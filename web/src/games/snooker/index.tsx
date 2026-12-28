@@ -435,11 +435,27 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
   const [spinY, setSpinY] = useState(0)
   const [aimLocked, setAimLocked] = useState(false)
   const [replaying, setReplaying] = useState(false)
+  const [charging, setCharging] = useState(false)
   const [hoverSpot, setHoverSpot] = useState<{ x: number; y: number } | null>(null)
 
   const lastPlayedSeqRef = useRef<number>(0)
   const replayBallsRef = useRef<SnookerBall[] | null>(null)
-  const draggingPowerRef = useRef<{ startX: number; startY: number; baseAngle: number } | null>(null)
+  const angleRef = useRef(angle)
+  const powerRef = useRef(power)
+  angleRef.current = angle
+  powerRef.current = power
+
+  const chargeStateRef = useRef<{
+    active: boolean
+    source: 'canvas' | 'space' | 'button'
+    baseAngle: number
+    startX: number
+    startY: number
+    manualDrag: boolean
+    rafId: number
+    lastTs: number
+    dir: 1 | -1
+  } | null>(null)
 
   const isMyTurn = !room.isSpectator && Boolean(state) && !state?.finished && room.yourSeat === state?.turn
 
@@ -476,26 +492,129 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
     [isMyTurn, replaying, sendAction, spinX, spinY, state],
   )
 
-  // Spacebar shortcut to shoot cleanly when aimed
+  const cancelCharge = useCallback(() => {
+    const ch = chargeStateRef.current
+    if (!ch) return
+    window.cancelAnimationFrame(ch.rafId)
+    chargeStateRef.current = null
+    setCharging(false)
+  }, [])
+
+  const startCharge = useCallback(
+    (source: 'canvas' | 'space' | 'button', lockedAngle: number, startX = 0, startY = 0) => {
+      if (!isMyTurn || replaying || !state) return
+      if (state.phase === 'place_cue' && state.balls[0]?.potted) return
+      if (chargeStateRef.current?.active) return
+
+      setAngle(lockedAngle)
+      angleRef.current = lockedAngle
+      setPower(0.1)
+      powerRef.current = 0.1
+      setCharging(true)
+
+      const cs = {
+        active: true,
+        source,
+        baseAngle: lockedAngle,
+        startX,
+        startY,
+        manualDrag: false,
+        rafId: 0,
+        lastTs: performance.now(),
+        dir: 1 as 1 | -1,
+      }
+      chargeStateRef.current = cs
+
+      const loop = (now: number) => {
+        if (!chargeStateRef.current || chargeStateRef.current !== cs || !cs.active) return
+        const dt = Math.min(0.05, (now - cs.lastTs) / 1000)
+        cs.lastTs = now
+        if (!cs.manualDrag) {
+          // Smooth breathing oscillation: 10% -> 100% -> 10% (~1.25s per sweep)
+          let next = powerRef.current + cs.dir * dt * 0.72
+          if (next >= 1) {
+            next = 1
+            cs.dir = -1
+          } else if (next <= 0.1) {
+            next = 0.1
+            cs.dir = 1
+          }
+          powerRef.current = next
+          setPower(next)
+        }
+        cs.rafId = window.requestAnimationFrame(loop)
+      }
+      cs.rafId = window.requestAnimationFrame(loop)
+    },
+    [isMyTurn, replaying, state],
+  )
+
+  const releaseCharge = useCallback(
+    (expectedSource?: 'canvas' | 'space' | 'button') => {
+      const ch = chargeStateRef.current
+      if (!ch || !ch.active) return
+      if (expectedSource && ch.source !== expectedSource) return
+      window.cancelAnimationFrame(ch.rafId)
+      const shotAngle = ch.baseAngle
+      const shotPower = powerRef.current
+      chargeStateRef.current = null
+      setCharging(false)
+      fireShot(shotAngle, shotPower)
+    },
+    [fireShot],
+  )
+
+  useEffect(() => () => cancelCharge(), [cancelCharge])
+
+  // Global mouseup & keyboard hold-to-charge listeners
   useEffect(() => {
+    const onWinMouseUp = () => {
+      if (chargeStateRef.current?.source === 'canvas' || chargeStateRef.current?.source === 'button') {
+        releaseCharge()
+      }
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
-      if (!isMyTurn || replaying || !state || state.phase !== 'aim') return
+      if (e.code === 'Escape' && chargeStateRef.current?.active) {
+        e.preventDefault()
+        cancelCharge()
+        return
+      }
+      if (!isMyTurn || replaying || !state) return
+      if (state.phase === 'place_cue' && state.balls[0]?.potted) return
+
       if (e.code === 'Space') {
         e.preventDefault()
-        fireShot(angle, power)
-      } else if (e.code === 'ArrowLeft') {
+        if (!e.repeat && !chargeStateRef.current?.active) {
+          startCharge('space', angleRef.current)
+        }
+      } else if (e.code === 'ArrowLeft' && !chargeStateRef.current?.active) {
         e.preventDefault()
-        setAngle((a) => a - 0.012)
-      } else if (e.code === 'ArrowRight') {
+        setAimLocked(true)
+        setAngle((a) => a - 0.01)
+      } else if (e.code === 'ArrowRight' && !chargeStateRef.current?.active) {
         e.preventDefault()
-        setAngle((a) => a + 0.012)
+        setAimLocked(true)
+        setAngle((a) => a + 0.01)
       }
     }
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && chargeStateRef.current?.source === 'space') {
+        e.preventDefault()
+        releaseCharge('space')
+      }
+    }
+
+    window.addEventListener('mouseup', onWinMouseUp)
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [angle, fireShot, isMyTurn, power, replaying, state])
+    window.addEventListener('keyup', onKeyUp)
+    return () => {
+      window.removeEventListener('mouseup', onWinMouseUp)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+    }
+  }, [cancelCharge, isMyTurn, releaseCharge, replaying, startCharge, state])
 
   // 60fps deterministic replay loop when a new shot arrives from Go backend
   useEffect(() => {
@@ -624,15 +743,23 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
       return
     }
 
-    if (draggingPowerRef.current) {
-      const drag = draggingPowerRef.current
-      const cue = state.balls[0]
-      // Project pointer pull back along opposite aim vector to set intuitive pull-back power!
-      const pullDirX = -Math.cos(drag.baseAngle)
-      const pullDirY = -Math.sin(drag.baseAngle)
-      const proj = (pt.x - cue.x) * pullDirX + (pt.y - cue.y) * pullDirY
-      const nextPower = Math.max(0.08, Math.min(1, proj / 180))
-      setPower(nextPower)
+    if (chargeStateRef.current?.active) {
+      const ch = chargeStateRef.current
+      if (ch.source === 'canvas') {
+        // If user deliberately pulls mouse >22px, seamlessly switch to manual pull-back drag!
+        if (!ch.manualDrag && Math.hypot(pt.x - ch.startX, pt.y - ch.startY) > 22) {
+          ch.manualDrag = true
+        }
+        if (ch.manualDrag) {
+          const cue = state.balls[0]
+          const pullDirX = -Math.cos(ch.baseAngle)
+          const pullDirY = -Math.sin(ch.baseAngle)
+          const proj = (pt.x - cue.x) * pullDirX + (pt.y - cue.y) * pullDirY
+          const nextPower = Math.max(0.08, Math.min(1, proj / 180))
+          powerRef.current = nextPower
+          setPower(nextPower)
+        }
+      }
       return
     }
 
@@ -656,25 +783,21 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
     }
 
     if (e.button === 2) {
-      // Right-click cancels drag or unlocks aim
-      draggingPowerRef.current = null
+      // Right-click cancels charging or unlocks aim
+      cancelCharge()
       setAimLocked(false)
       return
     }
 
-    // Left-button press starts intuitive pull-back shot along locked angle!
+    // Left-button press locks current angle and starts smooth hold-to-charge oscillation!
     const cue = state.balls[0]
     const currentAngle = aimLocked ? angle : Math.atan2(pt.y - cue.y, pt.x - cue.x)
-    setAngle(currentAngle)
-    draggingPowerRef.current = { startX: pt.x, startY: pt.y, baseAngle: currentAngle }
+    startCharge('canvas', currentAngle, pt.x, pt.y)
   }
 
   const handleMouseUp = () => {
-    if (!draggingPowerRef.current) return
-    const drag = draggingPowerRef.current
-    draggingPowerRef.current = null
-    if (power >= 0.08) {
-      fireShot(drag.baseAngle, power)
+    if (chargeStateRef.current?.source === 'canvas') {
+      releaseCharge('canvas')
     }
   }
 
@@ -715,8 +838,31 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
           spinX < -0.15 ? '+左塞' : spinX > 0.15 ? '+右塞' : ''
         }`
 
+  const powerPct = Math.round(power * 100)
+  const powerColorClass =
+    powerPct < 45 ? 'bg-emerald-500' : powerPct < 78 ? 'bg-amber-500' : 'bg-red-500'
+
   const boardElement = (
-    <div className="flex h-full w-full flex-col items-center justify-center gap-2">
+    <div className="relative flex h-full w-full flex-col items-center justify-center gap-2">
+      {/* Live On-Table Hold-to-Charge Power HUD */}
+      {charging && (
+        <div className="pointer-events-none absolute top-3 z-20 flex w-72 flex-col gap-1 rounded-xl border border-white/25 bg-zinc-950/90 px-3.5 py-2 text-white shadow-xl backdrop-blur-sm">
+          <div className="flex items-center justify-between text-xs font-bold">
+            <span>🔥 正在蓄力 · 松手立即出杆</span>
+            <span className="font-mono text-sm text-amber-300">{powerPct}%</span>
+          </div>
+          <div className="h-3 w-full overflow-hidden rounded-full bg-zinc-800">
+            <div
+              className={`h-full transition-none ${powerColorClass}`}
+              style={{ width: `${powerPct}%` }}
+            />
+          </div>
+          <div className="text-center text-[10px] text-zinc-400">
+            按右键或 Esc 可取消击球
+          </div>
+        </div>
+      )}
+
       <canvas
         ref={canvasRef}
         width={totalW}
@@ -726,7 +872,6 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
         onMouseUp={handleMouseUp}
         onMouseLeave={() => {
           setHoverSpot(null)
-          draggingPowerRef.current = null
         }}
         onContextMenu={(e) => e.preventDefault()}
         onWheel={handleWheel}
@@ -740,7 +885,7 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
         <span>
           {state.phase === 'place_cue'
             ? '👆 移动鼠标在绿框区域内点击即可放置白球'
-            : '🎯 移动鼠标瞄准 · 按住左键向后拉杆松手击球 · 滚轮/方向键微调角度 · 空格键出杆'}
+            : '🎯 移动瞄准 · 长按左键 / 空格键自动蓄力松手出杆（右键或 Esc 取消）· 滚轮/方向键微调角度'}
         </span>
       </div>
     </div>
@@ -839,31 +984,50 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
               </button>
             </div>
 
-            {/* Power Slider & Primary Shoot Button */}
+            {/* Power Slider & Hold-to-Charge Shoot Controls */}
             <div className="min-w-0 flex-1 space-y-2">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-medium">击球力度</span>
-                <span className="font-mono font-bold text-emerald-700">
-                  {Math.round(power * 100)}%
-                </span>
+                <span className="font-medium">{charging ? '蓄力中...' : '击球力度'}</span>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono font-bold text-emerald-700">{powerPct}%</span>
+                  <button
+                    type="button"
+                    disabled={!isMyTurn || replaying || charging || (state.phase === 'place_cue' && state.balls[0]?.potted)}
+                    onClick={() => fireShot(angle, power)}
+                    className="rounded border bg-background px-1.5 py-0.5 text-[10px] font-medium hover:bg-secondary disabled:opacity-40"
+                    title="直接按当前滑块力度出杆"
+                  >
+                    定力直击
+                  </button>
+                </div>
               </div>
               <input
                 type="range"
                 min={8}
                 max={100}
-                value={Math.round(power * 100)}
+                value={powerPct}
                 onChange={(e) => setPower(Number(e.target.value) / 100)}
                 className="w-full accent-emerald-600"
               />
               <div className="flex gap-1.5">
                 <Button
                   size="sm"
-                  className="flex-1 font-bold"
+                  variant={charging ? 'destructive' : 'default'}
+                  className="flex-1 select-none font-bold"
                   disabled={!isMyTurn || replaying || (state.phase === 'place_cue' && state.balls[0]?.potted)}
-                  onClick={() => fireShot(angle, power)}
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    startCharge('button', angleRef.current)
+                  }}
+                  onMouseUp={() => releaseCharge('button')}
+                  onTouchStart={(e) => {
+                    e.preventDefault()
+                    startCharge('button', angleRef.current)
+                  }}
+                  onTouchEnd={() => releaseCharge('button')}
                 >
                   <Crosshair className="mr-1.5 h-3.5 w-3.5" />
-                  {replaying ? '走球中...' : '击球 (空格)'}
+                  {replaying ? '走球中...' : charging ? `蓄力 ${powerPct}% (松手出杆)` : '长按蓄力击球'}
                 </Button>
                 <Button
                   size="icon"
