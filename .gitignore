@@ -1,0 +1,27 @@
+# Go build outputs
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+
+# Persistent data root (created at runtime)
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# Embedded frontend build artifacts (keep placeholder)
+/webembed/dist/*
+!/webembed/dist/index.html
+
+# OS / IDE / Agent continuity
+.DS_Store
+.idea/
+.vscode/
+.agent/

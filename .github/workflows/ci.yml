@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    name: Test & Verify Win10 Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install & Typecheck Frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Audit Chrome 109 CSS Compatibility
+        run: |
+          if grep -rnE "oklch\(|color-mix\(|@starting-style" web/dist/assets/*.css; then
+            echo "Detected Chrome 111+ CSS features in built bundle!"
+            exit 1
+          fi
+
+      - name: Embed Frontend into Go
+        run: |
+          rm -rf webembed/dist
+          mkdir -p webembed/dist
+          cp -R web/dist/. webembed/dist/
+
+      - name: Run Go Unit & Integration Tests
+        run: go test -v -race ./...
+
+      - name: Verify Windows 10 x64 Single-Binary Compilation
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w -X classplay/internal/config.Version=ci-${GITHUB_SHA::7}" \
+            -o dist/classplay-windows-amd64.exe ./cmd/classplay
+          ls -lh dist/classplay-windows-amd64.exe
