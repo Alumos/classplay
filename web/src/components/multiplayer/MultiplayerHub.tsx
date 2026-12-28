@@ -118,7 +118,8 @@ export function MultiplayerHub({
   }, [defaultOptions])
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    const vp = chatEndRef.current?.closest('[data-radix-scroll-area-viewport]') as HTMLElement | null
+    if (vp) vp.scrollTop = vp.scrollHeight
   }, [room?.chat.length])
 
   const visual = getGameVisual(game.id)
@@ -380,7 +381,7 @@ export function MultiplayerHub({
 
   const isHost = room.hostId === session.id
   const mySeatObj = room.seats.find((s) => s.playerId === session.id)
-  const humanCount = room.seats.filter((s) => !s.isBot).length
+  const humanCount = room.seats.filter((s) => !s.isBot && !s.left).length
   const rematchVotes = room.rematchVotes ?? []
   const iVotedRematch = rematchVotes.includes(session.id)
   const canStart =

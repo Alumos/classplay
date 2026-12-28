@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand"
 	"sort"
+	"time"
 
 	"classplay/internal/platform"
 )
@@ -18,9 +19,11 @@ const (
 	BaulkX     = 195.0
 	DRadius    = 75.0
 	CenterY    = TableH / 2.0
-	CornerPR   = 23.0
-	MiddlePR   = 21.5
-	MaxSimStep = 960 // 8 seconds at 120Hz
+	CornerPR   = 23.5
+	MiddlePR   = 22.0
+	KnuckleR   = 5.5
+	MaxSimStep = 1200 // 10 seconds at 120Hz
+	MaxFrames  = 600  // 10 seconds at 60Hz
 	SimDT      = 1.0 / 120.0
 )
 
@@ -30,13 +33,41 @@ type pocket struct {
 	R float64 `json:"r"`
 }
 
+type knuckle struct {
+	X float64
+	Y float64
+	R float64
+}
+
 var pockets = []pocket{
-	{X: 6, Y: 6, R: CornerPR},
-	{X: TableW / 2, Y: 0, R: MiddlePR},
-	{X: TableW - 6, Y: 6, R: CornerPR},
-	{X: 6, Y: TableH - 6, R: CornerPR},
-	{X: TableW / 2, Y: TableH, R: MiddlePR},
-	{X: TableW - 6, Y: TableH - 6, R: CornerPR},
+	{X: 3, Y: 3, R: CornerPR},
+	{X: TableW / 2, Y: -3, R: MiddlePR},
+	{X: TableW - 3, Y: 3, R: CornerPR},
+	{X: 3, Y: TableH - 3, R: CornerPR},
+	{X: TableW / 2, Y: TableH + 3, R: MiddlePR},
+	{X: TableW - 3, Y: TableH - 3, R: CornerPR},
+}
+
+// 12 flush cushion-nose knuckles flanking the 6 pocket jaws so near-misses realistically rattle!
+var pocketKnuckles = []knuckle{
+	// Top-left corner
+	{X: 35, Y: -KnuckleR, R: KnuckleR},
+	{X: -KnuckleR, Y: 35, R: KnuckleR},
+	// Top-middle
+	{X: TableW/2 - 27, Y: -KnuckleR, R: KnuckleR},
+	{X: TableW/2 + 27, Y: -KnuckleR, R: KnuckleR},
+	// Top-right corner
+	{X: TableW - 35, Y: -KnuckleR, R: KnuckleR},
+	{X: TableW + KnuckleR, Y: 35, R: KnuckleR},
+	// Bottom-left corner
+	{X: 35, Y: TableH + KnuckleR, R: KnuckleR},
+	{X: -KnuckleR, Y: TableH - 35, R: KnuckleR},
+	// Bottom-middle
+	{X: TableW/2 - 27, Y: TableH + KnuckleR, R: KnuckleR},
+	{X: TableW/2 + 27, Y: TableH + KnuckleR, R: KnuckleR},
+	// Bottom-right corner
+	{X: TableW - 35, Y: TableH + KnuckleR, R: KnuckleR},
+	{X: TableW + KnuckleR, Y: TableH - 35, R: KnuckleR},
 }
 
 // Snooker official spot coordinates (for values 2..7: Yellow, Green, Brown, Blue, Pink, Black).
@@ -128,6 +159,7 @@ func (m *Module) NewMatch(players []platform.SeatPlayer, options map[string]any)
 		clearColor:   2,
 		winnerSeat:   -1,
 		lastAction:   lastAction,
+		lastStepKind: "opening",
 		shotSeq:      0,
 		remainingRed: countReds(balls),
 	}, nil
@@ -153,15 +185,18 @@ type ShotEvent struct {
 	BallID    int     `json:"ballId,omitempty"`
 }
 
-// ShotReplay carries compact 60Hz keyframes for smooth client animation.
+// ShotReplay carries compact 60Hz keyframes for smooth interpolated client animation.
 type ShotReplay struct {
-	Seq    int             `json:"seq"`
-	Angle  float64         `json:"angle"`
-	Power  float64         `json:"power"`
-	SpinX  float64         `json:"spinX"`
-	SpinY  float64         `json:"spinY"`
-	Frames [][][3]float64  `json:"frames"` // each frame: list of [ballId, x, y] (only active/on-table balls)
-	Events []ShotEvent     `json:"events,omitempty"`
+	Seq         int            `json:"seq"`
+	ShooterSeat int            `json:"shooterSeat"`
+	ShooterName string         `json:"shooterName,omitempty"`
+	IsBot       bool           `json:"isBot,omitempty"`
+	Angle       float64        `json:"angle"`
+	Power       float64        `json:"power"`
+	SpinX       float64        `json:"spinX"`
+	SpinY       float64        `json:"spinY"`
+	Frames      [][][3]float64 `json:"frames"` // each frame: list of [ballId, x, y] (only active/on-table balls)
+	Events      []ShotEvent    `json:"events,omitempty"`
 }
 
 type StateView struct {
@@ -204,6 +239,7 @@ type Match struct {
 	remainingRed int
 	lastAction   string
 	lastFoul     bool
+	lastStepKind string // "opening" | "place_cue" | "shot"
 	lastShot     *ShotReplay
 	shotSeq      int
 	finished     bool
@@ -400,6 +436,7 @@ func (g *Match) placeCue(seat int, x, y float64) (platform.ActionResult, error) 
 	g.balls[0].VX = 0
 	g.balls[0].VY = 0
 	g.phase = "aim"
+	g.lastStepKind = "place_cue"
 	g.lastAction = fmt.Sprintf("%s 放好了白球，请瞄准击球！", g.players[seat].Nickname)
 	return platform.ActionResult{WinnerSeat: -1}, nil
 }
@@ -451,7 +488,11 @@ func (g *Match) shoot(seat int, angle, power, spinX, spinY float64) (platform.Ac
 	sim := g.simulateShot(angle, power, spinX, spinY)
 	g.shotSeq++
 	sim.replay.Seq = g.shotSeq
+	sim.replay.ShooterSeat = seat
+	sim.replay.ShooterName = g.players[seat].Nickname
+	sim.replay.IsBot = g.players[seat].IsBot
 	g.lastShot = &sim.replay
+	g.lastStepKind = "shot"
 
 	if g.mode == "8ball" {
 		return g.resolveEightBall(seat, sim), nil
@@ -466,8 +507,19 @@ type simOutcome struct {
 	replay       ShotReplay
 }
 
+func inTopBottomMouth(x float64) bool {
+	if x < 35 || x > TableW-35 {
+		return true
+	}
+	return math.Abs(x-TableW/2) < 27
+}
+
+func inLeftRightMouth(y float64) bool {
+	return y < 35 || y > TableH-35
+}
+
 func (g *Match) simulateShot(angle, power, spinX, spinY float64) simOutcome {
-	speed := 170.0 + power*1180.0
+	speed := 155.0 + power*1120.0
 	dirX := math.Cos(angle)
 	dirY := math.Sin(angle)
 
@@ -485,18 +537,23 @@ func (g *Match) simulateShot(angle, power, spinX, spinY float64) simOutcome {
 		},
 	}
 
-	cueSpinApplied := false
+	// Realistic longitudinal follow/draw spin stored as latent velocity transferred via cloth friction after first impact.
+	cueSpinVX := dirX * spinY * speed * 0.68
+	cueSpinVY := dirY * spinY * speed * 0.68
+	cueHasHit := false
 	sideSpin := spinX
+
 	const (
-		restitutionBall = 0.94
-		restitutionRail = 0.84
-		frictionAccel   = 205.0
-		velDamp         = 0.9965
-		stopThreshold   = 5.0
+		restitutionBall = 0.945
+		restitutionRail = 0.83
+		rollingDecel    = 148.0 // smooth linear baize rolling deceleration (px/s^2)
+		velDamp         = 0.9993
+		spinGripAccel   = 560.0 // smooth angular-to-linear spin conversion on cloth
+		stopThreshold   = 2.6
 	)
 
-	recordFrame := func() {
-		if len(out.replay.Frames) >= 420 {
+	recordFrame := func(force bool) {
+		if !force && len(out.replay.Frames) >= MaxFrames-1 {
 			return
 		}
 		frame := make([][3]float64, 0, len(g.balls))
@@ -508,12 +565,31 @@ func (g *Match) simulateShot(angle, power, spinX, spinY float64) simOutcome {
 		}
 		out.replay.Frames = append(out.replay.Frames, frame)
 	}
-	recordFrame()
+	recordFrame(true)
+
+	potBall := func(i int, frameIdx int) {
+		b := &g.balls[i]
+		b.Potted = true
+		b.VX = 0
+		b.VY = 0
+		if i == 0 {
+			out.cueScratched = true
+			cueSpinVX = 0
+			cueSpinVY = 0
+		} else {
+			out.pottedIdxs = append(out.pottedIdxs, i)
+		}
+		out.replay.Events = append(out.replay.Events, ShotEvent{
+			Frame:  frameIdx,
+			Kind:   "pot",
+			BallID: b.ID,
+		})
+	}
 
 	for step := 1; step <= MaxSimStep; step++ {
 		frameIdx := len(out.replay.Frames)
 
-		// 1. Advance positions & check pocket drops
+		// 1. Advance positions, check pocket drops, cushion jaws, and straight rails
 		for i := range g.balls {
 			b := &g.balls[i]
 			if b.Potted {
@@ -522,74 +598,100 @@ func (g *Match) simulateShot(angle, power, spinX, spinY float64) simOutcome {
 			b.X += b.VX * SimDT
 			b.Y += b.VY * SimDT
 
-			// Pocket check
+			// Pocket drop check
+			dropped := false
 			for _, pk := range pockets {
 				if math.Hypot(b.X-pk.X, b.Y-pk.Y) < pk.R {
-					b.Potted = true
-					b.VX = 0
-					b.VY = 0
-					if i == 0 {
-						out.cueScratched = true
-					} else {
-						out.pottedIdxs = append(out.pottedIdxs, i)
-					}
-					out.replay.Events = append(out.replay.Events, ShotEvent{
-						Frame:  frameIdx,
-						Kind:   "pot",
-						BallID: b.ID,
-					})
+					potBall(i, frameIdx)
+					dropped = true
 					break
 				}
 			}
-			if b.Potted {
+			if dropped {
 				continue
 			}
 
-			// Cushion bounce (skip near pockets to let balls enter mouths smoothly)
 			hitRail := false
-			if b.X < BallR {
-				b.X = BallR
-				b.VX = math.Abs(b.VX) * restitutionRail
-				if i == 0 && math.Abs(sideSpin) > 0.05 {
-					b.VY += sideSpin * math.Abs(b.VX) * 0.24
-					sideSpin *= 0.45
+			// Rounded cushion-nose jaw bumpers (enables authentic pocket rattles)
+			for _, kn := range pocketKnuckles {
+				dx := b.X - kn.X
+				dy := b.Y - kn.Y
+				minD := BallR + kn.R
+				distSq := dx*dx + dy*dy
+				if distSq < minD*minD && distSq > 1e-9 {
+					dist := math.Sqrt(distSq)
+					nx := dx / dist
+					ny := dy / dist
+					b.X = kn.X + nx*minD
+					b.Y = kn.Y + ny*minD
+					vn := b.VX*nx + b.VY*ny
+					if vn < 0 {
+						b.VX -= (1.0 + restitutionRail) * vn * nx
+						b.VY -= (1.0 + restitutionRail) * vn * ny
+						hitRail = true
+					}
 				}
-				hitRail = true
-			} else if b.X > TableW-BallR {
-				b.X = TableW - BallR
-				b.VX = -math.Abs(b.VX) * restitutionRail
-				if i == 0 && math.Abs(sideSpin) > 0.05 {
-					b.VY -= sideSpin * math.Abs(b.VX) * 0.24
-					sideSpin *= 0.45
-				}
-				hitRail = true
 			}
 
-			if b.Y < BallR {
-				b.Y = BallR
-				b.VY = math.Abs(b.VY) * restitutionRail
-				if i == 0 && math.Abs(sideSpin) > 0.05 {
-					b.VX -= sideSpin * math.Abs(b.VY) * 0.24
-					sideSpin *= 0.45
+			// Straight cushion bounce (only outside pocket mouths so balls glide cleanly into pockets)
+			if !inLeftRightMouth(b.Y) {
+				if b.X < BallR {
+					b.X = BallR
+					b.VX = math.Abs(b.VX) * restitutionRail
+					if i == 0 && math.Abs(sideSpin) > 0.05 {
+						b.VY += sideSpin * math.Abs(b.VX) * 0.25
+						sideSpin *= 0.45
+					}
+					hitRail = true
+				} else if b.X > TableW-BallR {
+					b.X = TableW - BallR
+					b.VX = -math.Abs(b.VX) * restitutionRail
+					if i == 0 && math.Abs(sideSpin) > 0.05 {
+						b.VY -= sideSpin * math.Abs(b.VX) * 0.25
+						sideSpin *= 0.45
+					}
+					hitRail = true
 				}
-				hitRail = true
-			} else if b.Y > TableH-BallR {
-				b.Y = TableH - BallR
-				b.VY = -math.Abs(b.VY) * restitutionRail
-				if i == 0 && math.Abs(sideSpin) > 0.05 {
-					b.VX += sideSpin * math.Abs(b.VY) * 0.24
-					sideSpin *= 0.45
+			} else if b.X < 0 || b.X > TableW {
+				potBall(i, frameIdx)
+				continue
+			}
+
+			if !inTopBottomMouth(b.X) {
+				if b.Y < BallR {
+					b.Y = BallR
+					b.VY = math.Abs(b.VY) * restitutionRail
+					if i == 0 && math.Abs(sideSpin) > 0.05 {
+						b.VX -= sideSpin * math.Abs(b.VY) * 0.25
+						sideSpin *= 0.45
+					}
+					hitRail = true
+				} else if b.Y > TableH-BallR {
+					b.Y = TableH - BallR
+					b.VY = -math.Abs(b.VY) * restitutionRail
+					if i == 0 && math.Abs(sideSpin) > 0.05 {
+						b.VX += sideSpin * math.Abs(b.VY) * 0.25
+						sideSpin *= 0.45
+					}
+					hitRail = true
 				}
-				hitRail = true
+			} else if b.Y < 0 || b.Y > TableH {
+				potBall(i, frameIdx)
+				continue
 			}
 
 			if hitRail {
+				if i == 0 {
+					// Rail rebound damps excess follow/draw spin naturally.
+					cueSpinVX *= 0.45
+					cueSpinVY *= 0.45
+				}
 				spd := math.Hypot(b.VX, b.VY)
-				if spd > 40 && len(out.replay.Events) < 60 {
+				if spd > 35 && len(out.replay.Events) < 80 {
 					out.replay.Events = append(out.replay.Events, ShotEvent{
 						Frame:     frameIdx,
 						Kind:      "rail",
-						Intensity: round2(clamp(spd/900.0, 0.1, 1.0)),
+						Intensity: round2(clamp(spd/850.0, 0.12, 1.0)),
 					})
 				}
 			}
@@ -629,8 +731,20 @@ func (g *Match) simulateShot(angle, power, spinX, spinY float64) simOutcome {
 					continue
 				}
 
-				if i == 0 && out.firstHitIdx == -1 {
-					out.firstHitIdx = j
+				if i == 0 {
+					if out.firstHitIdx == -1 {
+						out.firstHitIdx = j
+					}
+					if !cueHasHit {
+						cueHasHit = true
+						// Scale follow/draw transfer by fullness of hit (full-ball contact retains full spin effect).
+						hitFullness := clamp(math.Abs(velAlongNormal)/math.Max(speed, 100.0), 0.25, 1.0)
+						cueSpinVX *= hitFullness
+						cueSpinVY *= hitFullness
+					} else {
+						cueSpinVX *= 0.35
+						cueSpinVY *= 0.35
+					}
 				}
 
 				imp := -(1.0 + restitutionBall) * velAlongNormal / 2.0
@@ -639,26 +753,44 @@ func (g *Match) simulateShot(angle, power, spinX, spinY float64) simOutcome {
 				g.balls[j].VX += imp * nx
 				g.balls[j].VY += imp * ny
 
-				// Apply top/back spin (follow / draw) on cue ball's first object collision!
-				if i == 0 && !cueSpinApplied && math.Abs(spinY) > 0.05 {
-					cueSpinApplied = true
-					followMag := spinY * imp * 0.48
-					g.balls[0].VX += dirX * followMag
-					g.balls[0].VY += dirY * followMag
-				}
-
-				if imp > 25 && len(out.replay.Events) < 60 {
+				if imp > 22 && len(out.replay.Events) < 80 {
 					out.replay.Events = append(out.replay.Events, ShotEvent{
 						Frame:     frameIdx,
 						Kind:      "hit",
-						Intensity: round2(clamp(imp/900.0, 0.1, 1.0)),
+						Intensity: round2(clamp(imp/850.0, 0.1, 1.0)),
 					})
 				}
 			}
 		}
 
-		// 3. Apply cloth rolling friction & check global rest
-		moving := false
+		// 3. Apply smooth cue-ball follow/draw spin grip on cloth
+		spinActive := false
+		if !g.balls[0].Potted {
+			spinMag := math.Hypot(cueSpinVX, cueSpinVY)
+			if !cueHasHit {
+				// Spin gradually decays toward natural roll across long travel before contact.
+				cueSpinVX *= 0.9975
+				cueSpinVY *= 0.9975
+			} else if spinMag > 3.0 {
+				dv := math.Min(spinMag, spinGripAccel*SimDT)
+				ux := cueSpinVX / spinMag
+				uy := cueSpinVY / spinMag
+				g.balls[0].VX += ux * dv
+				g.balls[0].VY += uy * dv
+				rem := math.Max(0, spinMag-dv*1.15)
+				cueSpinVX = ux * rem
+				cueSpinVY = uy * rem
+				if rem > 3.0 {
+					spinActive = true
+				}
+			} else {
+				cueSpinVX = 0
+				cueSpinVY = 0
+			}
+		}
+
+		// 4. Apply realistic baize cloth rolling friction & check global rest
+		moving := spinActive
 		for i := range g.balls {
 			b := &g.balls[i]
 			if b.Potted {
@@ -671,7 +803,7 @@ func (g *Match) simulateShot(angle, power, spinX, spinY float64) simOutcome {
 				b.VX = 0
 				b.VY = 0
 			} else {
-				newSpd := spd - frictionAccel*SimDT
+				newSpd := spd - rollingDecel*SimDT
 				if newSpd <= stopThreshold {
 					b.VX = 0
 					b.VY = 0
@@ -685,10 +817,10 @@ func (g *Match) simulateShot(angle, power, spinX, spinY float64) simOutcome {
 		}
 
 		if step%2 == 0 {
-			recordFrame()
+			recordFrame(false)
 		}
 		if !moving {
-			recordFrame()
+			recordFrame(true)
 			break
 		}
 	}
@@ -1131,6 +1263,35 @@ func (g *Match) HandleResign(seat int) (platform.ActionResult, error) {
 	return platform.ActionResult{Finished: true, WinnerSeat: winner, Summary: summary}, nil
 }
 
+// NextBotDelay paces the AI realistically so players always see the full previous shot roll to a stop
+// plus a natural human observation pause before the AI lines up its next shot.
+func (g *Match) NextBotDelay() time.Duration {
+	switch g.lastStepKind {
+	case "place_cue":
+		return 1600 * time.Millisecond
+	case "shot":
+		var replayMs float64
+		cueMs := 420.0
+		if g.lastShot != nil {
+			replayMs = float64(len(g.lastShot.Frames)) * (1000.0 / 60.0)
+			if g.lastShot.IsBot {
+				cueMs = 1250.0 // includes opponent/AI cue aim & pullback animation
+			}
+		}
+		thinkMs := 1500.0
+		total := time.Duration(replayMs+cueMs+thinkMs) * time.Millisecond
+		if total < 2200*time.Millisecond {
+			total = 2200 * time.Millisecond
+		}
+		if total > 13500*time.Millisecond {
+			total = 13500 * time.Millisecond
+		}
+		return total
+	default:
+		return 1600 * time.Millisecond
+	}
+}
+
 func (g *Match) RunBotStep(seat int) (platform.ActionResult, bool, error) {
 	if g.finished || seat != g.turn {
 		return platform.ActionResult{WinnerSeat: -1}, false, nil
@@ -1196,7 +1357,7 @@ func (g *Match) RunBotStep(seat int) (platform.ActionResult, bool, error) {
 				score -= 80
 			}
 			if best == nil || score > best.score {
-				pwr := clamp(0.32+(dCG+dTP)/1200.0, 0.35, 0.85)
+				pwr := clamp(0.24+(dCG+dTP)/1350.0, 0.28, 0.78)
 				best = &candidate{
 					angle: math.Atan2(ay, ax),
 					power: pwr,
@@ -1206,23 +1367,118 @@ func (g *Match) RunBotStep(seat int) (platform.ActionResult, bool, error) {
 		}
 	}
 
-	var angle, power float64
+	var angle, power, spinY float64
 	if best != nil && best.score > -20 {
 		// Add slight realistic human jitter so the AI is fun to compete against.
 		angle = best.angle + (rand.Float64()-0.5)*0.022
 		power = best.power
+		spinY = (rand.Float64() - 0.45) * 0.35
 	} else if len(targets) > 0 {
-		// Safety / direct contact toward nearest target ball.
-		tb := g.balls[targets[0]]
-		angle = math.Atan2(tb.Y-cue.Y, tb.X-cue.X)
-		power = 0.45
+		angle, power = g.botSafetyShot(cue, targets)
 	} else {
 		angle = 0
-		power = 0.5
+		power = 0.42
 	}
 
-	res, err := g.shoot(seat, angle, power, 0, 0)
+	res, err := g.shoot(seat, angle, power, 0, spinY)
 	return res, err == nil, err
+}
+
+// botSafetyShot finds a legal, unblocked contact path to a target ball (including slight edge grazes
+// and 1-cushion escapes when snookered) so the AI doesn't recklessly smash into blocking color balls.
+func (g *Match) botSafetyShot(cue Ball, targets []int) (float64, float64) {
+	// 1. Direct or edge-graze unblocked contact to the nearest reachable target ball.
+	bestAngle := 0.0
+	bestPower := 0.38
+	bestDist := math.MaxFloat64
+	found := false
+
+	for _, idx := range targets {
+		tb := g.balls[idx]
+		dx := tb.X - cue.X
+		dy := tb.Y - cue.Y
+		dist := math.Hypot(dx, dy)
+		if dist < 1 {
+			continue
+		}
+		px := -dy / dist
+		py := dx / dist
+		// Try direct center first, then slight left/right edge touches to slip past blocking colors.
+		for _, offset := range []float64{0, BallR * 0.85, -BallR * 0.85, BallR * 1.45, -BallR * 1.45} {
+			ax := tb.X + px*offset
+			ay := tb.Y + py*offset
+			if ax < BallR || ax > TableW-BallR || ay < BallR || ay > TableH-BallR {
+				continue
+			}
+			if g.lineClear(cue.X, cue.Y, ax, ay, 0, idx) {
+				if dist < bestDist {
+					bestDist = dist
+					bestAngle = math.Atan2(ay-cue.Y, ax-cue.X)
+					bestPower = clamp(0.22+dist/1450.0, 0.25, 0.52)
+					found = true
+				}
+				break
+			}
+		}
+	}
+	if found {
+		return bestAngle, bestPower
+	}
+
+	// 2. Snookered! Try a 1-cushion escape off top/bottom/left/right rails.
+	type railMirror struct {
+		wallX, wallY float64
+		vertical     bool
+	}
+	mirrors := []railMirror{
+		{wallY: BallR, vertical: false},
+		{wallY: TableH - BallR, vertical: false},
+		{wallX: BallR, vertical: true},
+		{wallX: TableW - BallR, vertical: true},
+	}
+	for _, idx := range targets {
+		tb := g.balls[idx]
+		for _, m := range mirrors {
+			var bx, by float64
+			if m.vertical {
+				mx := 2*m.wallX - tb.X
+				if math.Abs(mx-cue.X) < 1e-6 {
+					continue
+				}
+				t := (m.wallX - cue.X) / (mx - cue.X)
+				if t <= 0.05 || t >= 0.95 {
+					continue
+				}
+				bx = m.wallX
+				by = cue.Y + t*(tb.Y-cue.Y)
+				if by < 36 || by > TableH-36 {
+					continue
+				}
+			} else {
+				my := 2*m.wallY - tb.Y
+				if math.Abs(my-cue.Y) < 1e-6 {
+					continue
+				}
+				t := (m.wallY - cue.Y) / (my - cue.Y)
+				if t <= 0.05 || t >= 0.95 {
+					continue
+				}
+				by = m.wallY
+				bx = cue.X + t*(tb.X-cue.X)
+				if bx < 36 || bx > TableW-36 || math.Abs(bx-TableW/2) < 28 {
+					continue
+				}
+			}
+			if g.lineClear(cue.X, cue.Y, bx, by, 0, idx) && g.lineClear(bx, by, tb.X, tb.Y, 0, idx) {
+				totalDist := math.Hypot(bx-cue.X, by-cue.Y) + math.Hypot(tb.X-bx, tb.Y-by)
+				return math.Atan2(by-cue.Y, bx-cue.X), clamp(0.30+totalDist/1500.0, 0.34, 0.68)
+			}
+		}
+	}
+
+	// Fallback toward nearest target
+	tb := g.balls[targets[0]]
+	return math.Atan2(tb.Y-cue.Y, tb.X-cue.X), 0.42
 }
 
 func (g *Match) botTargetIndices(seat int) []int {

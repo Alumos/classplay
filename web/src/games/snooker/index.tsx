@@ -1,12 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { Crosshair, Flag, Lock, RotateCcw, Unlock } from 'lucide-react'
+import { Bot, Crosshair, Flag, Lock, RotateCcw, Unlock } from 'lucide-react'
 import { GameArenaLayout } from '@/components/multiplayer/GameArenaLayout'
 import { TurnBanner } from '@/components/multiplayer/TurnBanner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import type { MultiplayerGameProps } from '@/games/registry'
-import { playCapturePop, playStepTick } from '@/lib/sound'
+import {
+  playBallClack,
+  playCueStrike,
+  playPocketDrop,
+  playRailThud,
+} from '@/lib/sound'
 
 interface SnookerBall {
   id: number
@@ -27,6 +32,9 @@ interface ShotEvent {
 
 interface ShotReplay {
   seq: number
+  shooterSeat?: number
+  shooterName?: string
+  isBot?: boolean
   angle: number
   power: number
   spinX: number
@@ -60,7 +68,34 @@ interface SnookerState {
   isDraw: boolean
 }
 
-const RAIL = 36
+interface DroppingBall {
+  ball: SnookerBall
+  startX: number
+  startY: number
+  pocketX: number
+  pocketY: number
+  startTs: number
+}
+
+interface RenderAimOverlay {
+  showAim: boolean
+  showGuide: boolean
+  angle: number
+  pullDist: number
+  locked: boolean
+  spinY: number
+  isOpponentCue?: boolean
+  showPlaceGhost: boolean
+  ghostX: number
+  ghostY: number
+  ghostValid: boolean
+  cueRollX: number
+  cueRollY: number
+  dropping?: DroppingBall[]
+  nowTs?: number
+}
+
+const RAIL = 40
 const COLOR_LABELS: Record<number, string> = {
   2: '黄球 (2分)',
   3: '绿球 (3分)',
@@ -68,6 +103,58 @@ const COLOR_LABELS: Record<number, string> = {
   5: '蓝球 (5分)',
   6: '粉球 (6分)',
   7: '黑球 (7分)',
+}
+
+const POCKET_CENTERS = [
+  { x: 3, y: 3 },
+  { x: 450, y: -3 },
+  { x: 897, y: 3 },
+  { x: 3, y: 447 },
+  { x: 450, y: 453 },
+  { x: 897, y: 447 },
+]
+
+// Cached procedural woven worsted baize felt texture (generated once, zero per-frame allocation)
+let cachedBaizePattern: CanvasPattern | null | undefined
+
+function getBaizePattern(ctx: CanvasRenderingContext2D): CanvasPattern | null {
+  if (cachedBaizePattern !== undefined) return cachedBaizePattern
+  try {
+    const tile = document.createElement('canvas')
+    tile.width = 96
+    tile.height = 96
+    const tctx = tile.getContext('2d')
+    if (!tctx) {
+      cachedBaizePattern = null
+      return null
+    }
+    const img = tctx.createImageData(96, 96)
+    const d = img.data
+    let seed = 1337
+    for (let i = 0; i < d.length; i += 4) {
+      seed = (seed * 16807) % 2147483647
+      const n = (seed % 25) - 12
+      d[i] = Math.max(0, Math.min(255, 16 + n))
+      d[i + 1] = Math.max(0, Math.min(255, 114 + n))
+      d[i + 2] = Math.max(0, Math.min(255, 65 + Math.floor(n * 0.7)))
+      d[i + 3] = 28
+    }
+    tctx.putImageData(img, 0, 0)
+    // Subtle directional cloth weave nap
+    tctx.strokeStyle = 'rgba(255,255,255,0.022)'
+    tctx.lineWidth = 1
+    for (let y = 0; y < 96; y += 3) {
+      tctx.beginPath()
+      tctx.moveTo(0, y)
+      tctx.lineTo(96, y)
+      tctx.stroke()
+    }
+    cachedBaizePattern = ctx.createPattern(tile, 'repeat')
+    return cachedBaizePattern
+  } catch {
+    cachedBaizePattern = null
+    return null
+  }
 }
 
 function targetDescription(state: SnookerState): string {
@@ -92,6 +179,18 @@ function targetDescription(state: SnookerState): string {
   return `清彩阶段：请按顺序击打【${COLOR_LABELS[state.clearColor] ?? '彩球'}】`
 }
 
+function isLegalTargetBall(state: SnookerState, b: SnookerBall): boolean {
+  if (state.mode === '8ball') {
+    if (state.targetType === 'solid') return b.kind === 'solid'
+    if (state.targetType === 'stripe') return b.kind === 'stripe'
+    if (state.targetType === 'eight') return b.kind === 'eight'
+    return b.kind === 'solid' || b.kind === 'stripe'
+  }
+  if (state.targetType === 'red') return b.kind === 'red'
+  if (state.targetType === 'color') return b.kind === 'color'
+  return b.kind === 'color' && b.value === state.clearColor
+}
+
 function raycastPreview(
   cue: SnookerBall,
   balls: SnookerBall[],
@@ -103,7 +202,6 @@ function raycastPreview(
   const dx = Math.cos(angle)
   const dy = Math.sin(angle)
 
-  // Distance to inner rail walls
   let minT = 2000
   if (dx > 1e-6) minT = Math.min(minT, (tableW - ballR - cue.x) / dx)
   if (dx < -1e-6) minT = Math.min(minT, (ballR - cue.x) / dx)
@@ -136,20 +234,249 @@ function raycastPreview(
   }
 }
 
+function nearestPocket(x: number, y: number): { x: number; y: number } {
+  let best = POCKET_CENTERS[0]
+  let bestD = Infinity
+  for (const pk of POCKET_CENTERS) {
+    const d = Math.hypot(x - pk.x, y - pk.y)
+    if (d < bestD) {
+      bestD = d
+      best = pk
+    }
+  }
+  return best
+}
+
+function easeOutCubic(t: number): number {
+  const k = 1 - Math.max(0, Math.min(1, t))
+  return 1 - k * k * k
+}
+
+function easeInOutCubic(t: number): number {
+  const x = Math.max(0, Math.min(1, t))
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2
+}
+
+function drawRealisticBall(
+  ctx: CanvasRenderingContext2D,
+  b: SnookerBall,
+  R: number,
+  isEightBall: boolean,
+  cueRollX: number,
+  cueRollY: number,
+  scale = 1,
+  alpha = 1,
+) {
+  const r = R * scale
+  if (r <= 0.5 || alpha <= 0.01) return
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+
+  // 1. Directional cast shadow + tight ambient occlusion ring directly under ball
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.34)'
+  ctx.beginPath()
+  ctx.ellipse(b.x + 2.6 * scale, b.y + 3.4 * scale, r * 1.02, r * 0.94, 0.25, 0, Math.PI * 2)
+  ctx.fill()
+
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.24)'
+  ctx.beginPath()
+  ctx.arc(b.x + 0.5, b.y + 0.8, r * 1.01, 0, Math.PI * 2)
+  ctx.fill()
+
+  // 2. Clipped ball sphere body
+  ctx.beginPath()
+  ctx.arc(b.x, b.y, r, 0, Math.PI * 2)
+  ctx.clip()
+
+  const baseColor =
+    b.id === 0
+      ? '#f7f3e8' // Warm Aramith ivory cue ball
+      : b.kind === 'red'
+        ? '#c81e1e'
+        : b.color
+
+  if (b.kind === 'stripe') {
+    ctx.fillStyle = '#f8f5ec'
+    ctx.fillRect(b.x - r, b.y - r, r * 2, r * 2)
+    ctx.fillStyle = baseColor
+    ctx.fillRect(b.x - r, b.y - r * 0.56, r * 2, r * 1.12)
+  } else {
+    ctx.fillStyle = baseColor
+    ctx.fillRect(b.x - r, b.y - r, r * 2, r * 2)
+  }
+
+  // 3. 8-ball number disc
+  if (isEightBall && b.id > 0) {
+    ctx.fillStyle = '#faf8f2'
+    ctx.beginPath()
+    ctx.arc(b.x, b.y, r * 0.48, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = '#18181b'
+    ctx.font = `bold ${Math.max(7, Math.round(8.5 * scale))}px monospace`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(String(b.value), b.x, b.y + 0.5)
+  }
+
+  // 4. Cue ball rotating pro measles sighting dots (projects 3D sphere roll!)
+  if (b.id === 0) {
+    const spots: Array<[number, number]> = [
+      [cueRollX, cueRollY],
+      [cueRollX + Math.PI, cueRollY],
+      [cueRollX + Math.PI / 2, cueRollY + Math.PI / 2],
+      [cueRollX - Math.PI / 2, cueRollY - Math.PI / 2],
+    ]
+    for (const [ax, ay] of spots) {
+      const sx = Math.sin(ax) * Math.cos(ay)
+      const sy = Math.sin(ay)
+      const sz = Math.cos(ax) * Math.cos(ay)
+      if (sz > 0.08) {
+        ctx.fillStyle = `rgba(205, 32, 32, ${(0.22 + sz * 0.58).toFixed(2)})`
+        ctx.beginPath()
+        ctx.ellipse(
+          b.x + sx * r * 0.78,
+          b.y + sy * r * 0.78,
+          Math.max(0.8, 1.8 * scale * (0.45 + 0.55 * sz)),
+          Math.max(0.8, 1.8 * scale * (0.45 + 0.55 * sz)),
+          0,
+          0,
+          Math.PI * 2,
+        )
+        ctx.fill()
+      }
+    }
+  }
+
+  // 5. Spherical shading (deep bottom rim + subtle emerald cloth bounce light)
+  const shade = ctx.createRadialGradient(
+    b.x - r * 0.34,
+    b.y - r * 0.36,
+    r * 0.1,
+    b.x + r * 0.08,
+    b.y + r * 0.1,
+    r * 1.08,
+  )
+  shade.addColorStop(0, 'rgba(255, 255, 255, 0.32)')
+  shade.addColorStop(0.45, 'rgba(255, 255, 255, 0.03)')
+  shade.addColorStop(0.78, 'rgba(0, 0, 0, 0.24)')
+  shade.addColorStop(1, 'rgba(0, 0, 0, 0.50)')
+  ctx.fillStyle = shade
+  ctx.fillRect(b.x - r, b.y - r, r * 2, r * 2)
+
+  // Subtle green felt bounce reflection on lower edge
+  const bounce = ctx.createRadialGradient(
+    b.x + r * 0.3,
+    b.y + r * 0.65,
+    r * 0.05,
+    b.x + r * 0.3,
+    b.y + r * 0.65,
+    r * 0.75,
+  )
+  bounce.addColorStop(0, 'rgba(34, 197, 94, 0.20)')
+  bounce.addColorStop(1, 'rgba(34, 197, 94, 0)')
+  ctx.fillStyle = bounce
+  ctx.fillRect(b.x - r, b.y - r, r * 2, r * 2)
+
+  // Crisp overhead lamp specular glint
+  const glint = ctx.createRadialGradient(
+    b.x - r * 0.34,
+    b.y - r * 0.36,
+    0,
+    b.x - r * 0.34,
+    b.y - r * 0.36,
+    r * 0.36,
+  )
+  glint.addColorStop(0, 'rgba(255, 255, 255, 0.90)')
+  glint.addColorStop(0.45, 'rgba(255, 255, 255, 0.32)')
+  glint.addColorStop(1, 'rgba(255, 255, 255, 0)')
+  ctx.fillStyle = glint
+  ctx.beginPath()
+  ctx.arc(b.x - r * 0.34, b.y - r * 0.36, r * 0.36, 0, Math.PI * 2)
+  ctx.fill()
+
+  ctx.restore()
+}
+
+function drawTaperedCueStick(
+  ctx: CanvasRenderingContext2D,
+  cueX: number,
+  cueY: number,
+  angle: number,
+  pullDist: number,
+  isOpponent: boolean,
+) {
+  const stickLen = 285
+  const tipHalf = 1.9
+  const midHalf = 4.2
+  const buttHalf = 6.2
+
+  ctx.save()
+  ctx.translate(cueX, cueY)
+  ctx.rotate(angle + Math.PI) // +X axis extends backward behind the cue ball
+
+  // Ground shadow under stick
+  ctx.save()
+  ctx.translate(2, 5)
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.32)'
+  ctx.beginPath()
+  ctx.moveTo(pullDist, -tipHalf)
+  ctx.lineTo(pullDist + stickLen, -buttHalf)
+  ctx.lineTo(pullDist + stickLen, buttHalf)
+  ctx.lineTo(pullDist, tipHalf)
+  ctx.closePath()
+  ctx.fill()
+  ctx.restore()
+
+  // Main tapered shaft polygon
+  ctx.beginPath()
+  ctx.moveTo(pullDist, -tipHalf)
+  ctx.lineTo(pullDist + stickLen, -buttHalf)
+  ctx.lineTo(pullDist + stickLen, buttHalf)
+  ctx.lineTo(pullDist, tipHalf)
+  ctx.closePath()
+
+  const shaftGrad = ctx.createLinearGradient(pullDist, 0, pullDist + stickLen, 0)
+  shaftGrad.addColorStop(0, '#38bdf8') // Blue Master chalk tip
+  shaftGrad.addColorStop(0.015, '#0284c7')
+  shaftGrad.addColorStop(0.018, '#d4af37') // Brass ferrule
+  shaftGrad.addColorStop(0.042, '#f5d77f')
+  shaftGrad.addColorStop(0.046, '#f6dfb4') // Light ash shaft
+  shaftGrad.addColorStop(0.58, '#dca560')
+  shaftGrad.addColorStop(0.62, isOpponent ? '#1e293b' : '#241812') // Ebony butt splice
+  shaftGrad.addColorStop(0.96, isOpponent ? '#0f172a' : '#160e0a')
+  shaftGrad.addColorStop(1, '#09090b') // Rubber bumper
+  ctx.fillStyle = shaftGrad
+  ctx.fill()
+
+  // Cylindrical highlight sheen along top edge of cue stick
+  const sheenGrad = ctx.createLinearGradient(0, -buttHalf, 0, buttHalf)
+  sheenGrad.addColorStop(0, 'rgba(255, 255, 255, 0.36)')
+  sheenGrad.addColorStop(0.45, 'rgba(255, 255, 255, 0.04)')
+  sheenGrad.addColorStop(1, 'rgba(0, 0, 0, 0.34)')
+  ctx.fillStyle = sheenGrad
+  ctx.fill()
+
+  // Decorative gold splice ring & nameplate badge on the butt
+  const spliceX = pullDist + stickLen * 0.62
+  ctx.strokeStyle = 'rgba(218, 172, 74, 0.85)'
+  ctx.lineWidth = 1.6
+  ctx.beginPath()
+  ctx.moveTo(spliceX, -midHalf - 0.5)
+  ctx.lineTo(spliceX, midHalf + 0.5)
+  ctx.stroke()
+
+  ctx.fillStyle = '#eab308'
+  ctx.fillRect(pullDist + stickLen * 0.82, -1.7, 15, 3.4)
+
+  ctx.restore()
+}
+
 function drawBilliardTable(
   ctx: CanvasRenderingContext2D,
   state: SnookerState,
   ballsToDraw: SnookerBall[],
-  aim: {
-    showAim: boolean
-    angle: number
-    power: number
-    locked: boolean
-    showPlaceGhost: boolean
-    ghostX: number
-    ghostY: number
-    ghostValid: boolean
-  },
+  aim: RenderAimOverlay,
 ) {
   const W = state.tableW
   const H = state.tableH
@@ -159,50 +486,161 @@ function drawBilliardTable(
 
   ctx.clearRect(0, 0, totalW, totalH)
 
-  // 1. Mahogany wood frame
+  // 1. Rich dark mahogany wood cabinet rail
   const railGrad = ctx.createLinearGradient(0, 0, 0, totalH)
-  railGrad.addColorStop(0, '#5a3114')
-  railGrad.addColorStop(0.5, '#3e200b')
-  railGrad.addColorStop(1, '#522c11')
+  railGrad.addColorStop(0, '#623518')
+  railGrad.addColorStop(0.18, '#4a260f')
+  railGrad.addColorStop(0.5, '#3b1d0a')
+  railGrad.addColorStop(0.82, '#4d2810')
+  railGrad.addColorStop(1, '#5d3115')
   ctx.fillStyle = railGrad
-  roundRect(ctx, 0, 0, totalW, totalH, 18)
+  roundRect(ctx, 0, 0, totalW, totalH, 22)
   ctx.fill()
 
-  // Brass corner & middle plates
-  ctx.fillStyle = '#d4a13e'
-  const cornerSize = 26
-  ctx.fillRect(0, 0, cornerSize, cornerSize)
-  ctx.fillRect(totalW - cornerSize, 0, cornerSize, cornerSize)
-  ctx.fillRect(0, totalH - cornerSize, cornerSize, cornerSize)
-  ctx.fillRect(totalW - cornerSize, totalH - cornerSize, cornerSize, cornerSize)
-  ctx.fillRect(RAIL + W / 2 - 18, 0, 36, 12)
-  ctx.fillRect(RAIL + W / 2 - 18, totalH - 12, 36, 12)
+  // Subtle wood highlight bevel on outer frame
+  ctx.strokeStyle = 'rgba(255, 214, 165, 0.16)'
+  ctx.lineWidth = 2
+  roundRect(ctx, 2, 2, totalW - 4, totalH - 4, 20)
+  ctx.stroke()
 
-  // Inner cushion bevel
-  ctx.fillStyle = '#094528'
-  roundRect(ctx, RAIL - 7, RAIL - 7, W + 14, H + 14, 8)
+  // Inner mahogany recess border
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)'
+  ctx.lineWidth = 2
+  roundRect(ctx, RAIL - 11, RAIL - 11, W + 22, H + 22, 10)
+  ctx.stroke()
+
+  // 2. Metallic brass corner & middle pocket plates
+  const drawBrassPlate = (x: number, y: number, w: number, h: number, r: number) => {
+    const bg = ctx.createLinearGradient(x, y, x + w, y + h)
+    bg.addColorStop(0, '#f3d479')
+    bg.addColorStop(0.45, '#c69231')
+    bg.addColorStop(1, '#8c6118')
+    ctx.fillStyle = bg
+    roundRect(ctx, x, y, w, h, r)
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(60, 36, 8, 0.45)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+  }
+  drawBrassPlate(1, 1, 34, 34, 14)
+  drawBrassPlate(totalW - 35, 1, 34, 34, 14)
+  drawBrassPlate(1, totalH - 35, 34, 34, 14)
+  drawBrassPlate(totalW - 35, totalH - 35, 34, 34, 14)
+  drawBrassPlate(RAIL + W / 2 - 22, 1, 44, 15, 5)
+  drawBrassPlate(RAIL + W / 2 - 22, totalH - 16, 44, 15, 5)
+
+  // Inlaid mother-of-pearl aiming sights along the mahogany rails
+  ctx.fillStyle = 'rgba(246, 236, 208, 0.72)'
+  const sightYTop = RAIL * 0.42
+  const sightYBot = totalH - RAIL * 0.42
+  for (const frac of [0.125, 0.25, 0.375, 0.625, 0.75, 0.875]) {
+    const sx = RAIL + W * frac
+    ctx.beginPath()
+    ctx.arc(sx, sightYTop, 2.3, 0, Math.PI * 2)
+    ctx.arc(sx, sightYBot, 2.3, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  const sightXLeft = RAIL * 0.42
+  const sightXRight = totalW - RAIL * 0.42
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const sy = RAIL + H * frac
+    ctx.beginPath()
+    ctx.arc(sightXLeft, sy, 2.3, 0, Math.PI * 2)
+    ctx.arc(sightXRight, sy, 2.3, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  // 3. Dark pocket well surround + baize tournament cloth
+  ctx.fillStyle = '#07351e'
+  roundRect(ctx, RAIL - 9, RAIL - 9, W + 18, H + 18, 9)
   ctx.fill()
 
-  // 2. Baize tournament cloth
-  const clothGrad = ctx.createRadialGradient(RAIL + W * 0.5, RAIL + H * 0.45, 40, RAIL + W * 0.5, RAIL + H * 0.5, W * 0.65)
-  clothGrad.addColorStop(0, '#137b47')
-  clothGrad.addColorStop(1, '#0b5732')
-  ctx.fillStyle = clothGrad
-  ctx.fillRect(RAIL, RAIL, W, H)
-
-  // Subtle baize border shadow
-  ctx.strokeStyle = 'rgba(0,0,0,0.35)'
-  ctx.lineWidth = 4
-  ctx.strokeRect(RAIL + 2, RAIL + 2, W - 4, H - 4)
-
-  // 3. Baulk line, D semicircle & spots
   ctx.save()
   ctx.translate(RAIL, RAIL)
-  ctx.strokeStyle = 'rgba(255,255,255,0.42)'
-  ctx.lineWidth = 1.5
+
+  // Base cloth gradient
+  const clothGrad = ctx.createRadialGradient(W * 0.5, H * 0.48, 30, W * 0.5, H * 0.5, W * 0.68)
+  clothGrad.addColorStop(0, '#137c47')
+  clothGrad.addColorStop(0.6, '#0e693b')
+  clothGrad.addColorStop(1, '#094b2a')
+  ctx.fillStyle = clothGrad
+  ctx.fillRect(0, 0, W, H)
+
+  // Woven baize felt micro-texture
+  const pat = getBaizePattern(ctx)
+  if (pat) {
+    ctx.fillStyle = pat
+    ctx.fillRect(0, 0, W, H)
+  }
+
+  // Dual overhead Crucible tournament lamp glow pools
+  for (const lx of [W * 0.28, W * 0.72]) {
+    const lamp = ctx.createRadialGradient(lx, H * 0.5, 10, lx, H * 0.5, W * 0.34)
+    lamp.addColorStop(0, 'rgba(255, 250, 224, 0.11)')
+    lamp.addColorStop(0.55, 'rgba(255, 250, 224, 0.03)')
+    lamp.addColorStop(1, 'rgba(255, 250, 224, 0)')
+    ctx.fillStyle = lamp
+    ctx.fillRect(0, 0, W, H)
+  }
+
+  // 4. Sculpted 3D green cushion rails with angled mitered pocket jaws!
+  const drawCushionPoly = (pts: Array<[number, number]>, light: string, dark: string) => {
+    ctx.beginPath()
+    ctx.moveTo(pts[0][0], pts[0][1])
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1])
+    ctx.closePath()
+    const g = ctx.createLinearGradient(pts[0][0], pts[0][1], pts[2][0], pts[2][1])
+    g.addColorStop(0, light)
+    g.addColorStop(1, dark)
+    ctx.fillStyle = g
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+  }
+
+  const cDepth = 9
+  // Top-left & Top-right cushions
+  drawCushionPoly([[26, -cDepth], [W / 2 - 22, -cDepth], [W / 2 - 27, 0], [35, 0]], '#0b5b33', '#15864c')
+  drawCushionPoly([[W / 2 + 22, -cDepth], [W - 26, -cDepth], [W - 35, 0], [W / 2 + 27, 0]], '#0b5b33', '#15864c')
+  // Bottom-left & Bottom-right cushions
+  drawCushionPoly([[35, H], [W / 2 - 27, H], [W / 2 - 22, H + cDepth], [26, H + cDepth]], '#137c47', '#084727')
+  drawCushionPoly([[W / 2 + 27, H], [W - 35, H], [W - 26, H + cDepth], [W / 2 + 22, H + cDepth]], '#137c47', '#084727')
+  // Left & Right cushions
+  drawCushionPoly([[-cDepth, 26], [0, 35], [0, H - 35], [-cDepth, H - 26]], '#0a532f', '#148049')
+  drawCushionPoly([[W, 35], [W + cDepth, 26], [W + cDepth, H - 26], [W, H - 35]], '#148049', '#094a29')
+
+  // Soft drop shadow cast by all 4 cushions onto the baize cloth
+  const topSh = ctx.createLinearGradient(0, 0, 0, 10)
+  topSh.addColorStop(0, 'rgba(0,0,0,0.34)')
+  topSh.addColorStop(1, 'rgba(0,0,0,0)')
+  ctx.fillStyle = topSh
+  ctx.fillRect(0, 0, W, 10)
+
+  const leftSh = ctx.createLinearGradient(0, 0, 10, 0)
+  leftSh.addColorStop(0, 'rgba(0,0,0,0.28)')
+  leftSh.addColorStop(1, 'rgba(0,0,0,0)')
+  ctx.fillStyle = leftSh
+  ctx.fillRect(0, 0, 10, H)
+
+  const botSh = ctx.createLinearGradient(0, H - 8, 0, H)
+  botSh.addColorStop(0, 'rgba(0,0,0,0)')
+  botSh.addColorStop(1, 'rgba(0,0,0,0.24)')
+  ctx.fillStyle = botSh
+  ctx.fillRect(0, H - 8, W, 8)
+
+  const rightSh = ctx.createLinearGradient(W - 8, 0, W, 0)
+  rightSh.addColorStop(0, 'rgba(0,0,0,0)')
+  rightSh.addColorStop(1, 'rgba(0,0,0,0.24)')
+  ctx.fillStyle = rightSh
+  ctx.fillRect(W - 8, 0, 8, H)
+
+  // 5. Baulk line, D semicircle & official spot marks
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)'
+  ctx.lineWidth = 1.4
   ctx.beginPath()
-  ctx.moveTo(state.baulkX, 0)
-  ctx.lineTo(state.baulkX, H)
+  ctx.moveTo(state.baulkX, 1)
+  ctx.lineTo(state.baulkX, H - 1)
   ctx.stroke()
 
   if (state.mode !== '8ball') {
@@ -210,7 +648,7 @@ function drawBilliardTable(
     ctx.arc(state.baulkX, H / 2, state.dRadius, Math.PI / 2, Math.PI * 1.5)
     ctx.stroke()
     if (aim.showPlaceGhost) {
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.16)'
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.18)'
       ctx.beginPath()
       ctx.arc(state.baulkX, H / 2, state.dRadius, Math.PI / 2, Math.PI * 1.5)
       ctx.closePath()
@@ -218,42 +656,56 @@ function drawBilliardTable(
     }
   }
 
-  // Center & foot spots
-  ctx.fillStyle = 'rgba(255,255,255,0.45)'
-  for (const [sx, sy] of [
-    [W / 2, H / 2],
-    [660, H / 2],
-    [822, H / 2],
-  ]) {
+  // Spot pips (Yellow/Green/Brown/Blue/Pink/Black)
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.5)'
+  const spotCoords: Array<[number, number]> =
+    state.mode === '8ball'
+      ? [
+          [W / 2, H / 2],
+          [665, H / 2],
+        ]
+      : [
+          [state.baulkX, H / 2 + state.dRadius],
+          [state.baulkX, H / 2 - state.dRadius],
+          [state.baulkX, H / 2],
+          [W / 2, H / 2],
+          [660, H / 2],
+          [822, H / 2],
+        ]
+  for (const [sx, sy] of spotCoords) {
     ctx.beginPath()
-    ctx.arc(sx, sy, 2.5, 0, Math.PI * 2)
+    ctx.arc(sx, sy, 2.2, 0, Math.PI * 2)
     ctx.fill()
   }
 
-  // 4. Six pockets
-  const pocketPts = [
-    { x: 4, y: 4, r: 22 },
-    { x: W / 2, y: -2, r: 20 },
-    { x: W - 4, y: 4, r: 22 },
-    { x: 4, y: H - 4, r: 22 },
-    { x: W / 2, y: H + 2, r: 20 },
-    { x: W - 4, y: H - 4, r: 22 },
+  // 6. Six deep leather-rimmed pockets
+  const pocketVisuals = [
+    { x: 2, y: 2, r: 22.5 },
+    { x: W / 2, y: -4, r: 20.5 },
+    { x: W - 2, y: 2, r: 22.5 },
+    { x: 2, y: H - 2, r: 22.5 },
+    { x: W / 2, y: H + 4, r: 20.5 },
+    { x: W - 2, y: H - 2, r: 22.5 },
   ]
-  for (const pk of pocketPts) {
-    ctx.fillStyle = '#09090b'
+  for (const pk of pocketVisuals) {
+    const pg = ctx.createRadialGradient(pk.x, pk.y, 4, pk.x, pk.y, pk.r)
+    pg.addColorStop(0, '#020203')
+    pg.addColorStop(0.75, '#0b0a0c')
+    pg.addColorStop(1, '#261d17')
+    ctx.fillStyle = pg
     ctx.beginPath()
     ctx.arc(pk.x, pk.y, pk.r, 0, Math.PI * 2)
     ctx.fill()
-    ctx.strokeStyle = 'rgba(212,161,62,0.55)'
-    ctx.lineWidth = 2
+    ctx.strokeStyle = 'rgba(212, 161, 62, 0.42)'
+    ctx.lineWidth = 1.6
     ctx.stroke()
   }
 
-  // 5. Place-cue ghost preview
+  // 7. Place-cue ghost preview
   if (aim.showPlaceGhost) {
     ctx.save()
-    ctx.globalAlpha = 0.78
-    ctx.fillStyle = '#ffffff'
+    ctx.globalAlpha = 0.82
+    ctx.fillStyle = '#f7f3e8'
     ctx.beginPath()
     ctx.arc(aim.ghostX, aim.ghostY, R, 0, Math.PI * 2)
     ctx.fill()
@@ -263,142 +715,114 @@ function drawBilliardTable(
     ctx.restore()
   }
 
-  // 6. Aiming laser guide + ghost-ball collision deflection preview
+  // 8. Pro Aiming Laser + Ghost Ball + Object Path + Cue Deflection Tangent Line
   const cueBall = ballsToDraw.find((b) => b.id === 0 && !b.potted)
-  if (aim.showAim && cueBall) {
+  if (aim.showGuide && cueBall) {
     const preview = raycastPreview(cueBall, ballsToDraw, aim.angle, W, H, R)
+    const hitLegal = preview.hitBall ? isLegalTargetBall(state, preview.hitBall) : true
 
-    // Cue -> Ghost dashed line
     ctx.save()
-    ctx.strokeStyle = aim.locked ? 'rgba(250, 204, 21, 0.92)' : 'rgba(255, 255, 255, 0.8)'
-    ctx.lineWidth = 1.6
+    // Cue -> Ghost main sight line
+    ctx.strokeStyle = aim.isOpponentCue
+      ? 'rgba(255, 255, 255, 0.38)'
+      : aim.locked
+        ? 'rgba(250, 204, 21, 0.92)'
+        : 'rgba(255, 255, 255, 0.78)'
+    ctx.lineWidth = aim.isOpponentCue ? 1.2 : 1.5
     ctx.setLineDash([6, 5])
     ctx.beginPath()
     ctx.moveTo(cueBall.x, cueBall.y)
     ctx.lineTo(preview.gx, preview.gy)
     ctx.stroke()
 
-    // Ghost ball outline
+    // Ghost ball impact circle
     ctx.setLineDash([])
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)'
+    ctx.strokeStyle = aim.isOpponentCue
+      ? 'rgba(255, 255, 255, 0.35)'
+      : preview.hitBall && !hitLegal
+        ? 'rgba(248, 113, 113, 0.9)'
+        : 'rgba(255, 255, 255, 0.78)'
     ctx.lineWidth = 1.4
     ctx.beginPath()
     ctx.arc(preview.gx, preview.gy, R, 0, Math.PI * 2)
     ctx.stroke()
 
-    // Predicted object ball travel line!
-    if (preview.hitBall) {
+    if (preview.hitBall && !aim.isOpponentCue) {
       const ox = preview.hitBall.x - preview.gx
       const oy = preview.hitBall.y - preview.gy
       const olen = Math.hypot(ox, oy) || 1
       const ux = ox / olen
       const uy = oy / olen
-      ctx.strokeStyle = 'rgba(250, 204, 21, 0.95)'
+
+      // Highlight aimed target ball subtly (green/gold for legal target, soft red warning for foul target)
+      ctx.strokeStyle = hitLegal ? 'rgba(250, 204, 21, 0.72)' : 'rgba(248, 113, 113, 0.85)'
       ctx.lineWidth = 2
       ctx.beginPath()
-      ctx.moveTo(preview.hitBall.x, preview.hitBall.y)
-      ctx.lineTo(preview.hitBall.x + ux * 95, preview.hitBall.y + uy * 95)
+      ctx.arc(preview.hitBall.x, preview.hitBall.y, R + 3, 0, Math.PI * 2)
       ctx.stroke()
+
+      // Predicted object ball travel line
+      ctx.strokeStyle = hitLegal ? 'rgba(250, 204, 21, 0.94)' : 'rgba(248, 113, 113, 0.8)'
+      ctx.lineWidth = 2.1
+      ctx.beginPath()
+      ctx.moveTo(preview.hitBall.x, preview.hitBall.y)
+      ctx.lineTo(preview.hitBall.x + ux * 115, preview.hitBall.y + uy * 115)
+      ctx.stroke()
+
+      // Predicted cue-ball post-impact deflection / tangent + spin preview!
+      const shotDx = Math.cos(aim.angle)
+      const shotDy = Math.sin(aim.angle)
+      const dot = shotDx * ux + shotDy * uy
+      // Stun tangent vector = shotDir - dot * impactNormal
+      let tx = shotDx - dot * ux + shotDx * aim.spinY * 0.42
+      let ty = shotDy - dot * uy + shotDy * aim.spinY * 0.42
+      const tLen = Math.hypot(tx, ty)
+      if (tLen > 0.08) {
+        tx /= tLen
+        ty /= tLen
+        const segLen = Math.min(72, 24 + tLen * 52)
+        ctx.strokeStyle = 'rgba(186, 230, 253, 0.72)'
+        ctx.lineWidth = 1.4
+        ctx.setLineDash([4, 4])
+        ctx.beginPath()
+        ctx.moveTo(preview.gx, preview.gy)
+        ctx.lineTo(preview.gx + tx * segLen, preview.gy + ty * segLen)
+        ctx.stroke()
+      }
     }
     ctx.restore()
   }
 
-  // 7. Draw all active balls with glossy 3D lighting
+  // 9. Animated pocket-dropping balls (shrinking smoothly into dark pocket wells!)
+  if (aim.dropping && aim.dropping.length > 0 && aim.nowTs !== undefined) {
+    for (const db of aim.dropping) {
+      const p = Math.min(1, Math.max(0, (aim.nowTs - db.startTs) / 180))
+      if (p >= 1) continue
+      const eased = easeOutCubic(p)
+      const dx = db.startX + (db.pocketX - db.startX) * eased * 0.72
+      const dy = db.startY + (db.pocketY - db.startY) * eased * 0.72
+      drawRealisticBall(
+        ctx,
+        { ...db.ball, x: dx, y: dy },
+        R,
+        state.mode === '8ball',
+        aim.cueRollX,
+        aim.cueRollY,
+        1 - 0.42 * eased,
+        1 - eased,
+      )
+    }
+  }
+
+  // 10. All active balls on table with 3D lighting
   for (const b of ballsToDraw) {
     if (b.potted) continue
-
-    // Ground drop shadow
-    ctx.fillStyle = 'rgba(0,0,0,0.34)'
-    ctx.beginPath()
-    ctx.arc(b.x + 2.2, b.y + 3, R, 0, Math.PI * 2)
-    ctx.fill()
-
-    // Ball base color
-    ctx.save()
-    ctx.beginPath()
-    ctx.arc(b.x, b.y, R, 0, Math.PI * 2)
-    ctx.clip()
-
-    if (b.kind === 'stripe') {
-      ctx.fillStyle = '#fafafa'
-      ctx.fillRect(b.x - R, b.y - R, R * 2, R * 2)
-      ctx.fillStyle = b.color
-      ctx.fillRect(b.x - R, b.y - R * 0.56, R * 2, R * 1.12)
-    } else {
-      ctx.fillStyle = b.color
-      ctx.fillRect(b.x - R, b.y - R, R * 2, R * 2)
-    }
-
-    // 8-ball white number disc
-    if (state.mode === '8ball' && b.id > 0) {
-      ctx.fillStyle = '#ffffff'
-      ctx.beginPath()
-      ctx.arc(b.x, b.y, R * 0.48, 0, Math.PI * 2)
-      ctx.fill()
-      ctx.fillStyle = '#18181b'
-      ctx.font = 'bold 8.5px monospace'
-      ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
-      ctx.fillText(String(b.value), b.x, b.y + 0.5)
-    }
-
-    // Cue ball subtle red sighting dot
-    if (b.id === 0) {
-      ctx.fillStyle = 'rgba(220, 38, 38, 0.55)'
-      ctx.beginPath()
-      ctx.arc(b.x + 2.5, b.y - 2, 1.8, 0, Math.PI * 2)
-      ctx.fill()
-    }
-
-    // Specular lighting sheen
-    const sheen = ctx.createRadialGradient(b.x - R * 0.35, b.y - R * 0.35, R * 0.08, b.x, b.y, R * 1.05)
-    sheen.addColorStop(0, 'rgba(255,255,255,0.62)')
-    sheen.addColorStop(0.35, 'rgba(255,255,255,0.12)')
-    sheen.addColorStop(1, 'rgba(0,0,0,0.34)')
-    ctx.fillStyle = sheen
-    ctx.fillRect(b.x - R, b.y - R, R * 2, R * 2)
-    ctx.restore()
+    drawRealisticBall(ctx, b, R, state.mode === '8ball', aim.cueRollX, aim.cueRollY)
   }
 
-  // 8. Tapered Wooden Cue Stick pulled back by power
+  // 11. Authentic tapered ash wooden snooker cue stick
   if (aim.showAim && cueBall) {
-    const pullBack = 18 + aim.power * 68
-    const stickLen = 250
-    const backAngle = aim.angle + Math.PI
-    const bx = Math.cos(backAngle)
-    const by = Math.sin(backAngle)
-
-    const tipX = cueBall.x + bx * pullBack
-    const tipY = cueBall.y + by * pullBack
-    const buttX = cueBall.x + bx * (pullBack + stickLen)
-    const buttY = cueBall.y + by * (pullBack + stickLen)
-
-    ctx.save()
-    ctx.lineCap = 'round'
-    // Shadow
-    ctx.strokeStyle = 'rgba(0,0,0,0.35)'
-    ctx.lineWidth = 7
-    ctx.beginPath()
-    ctx.moveTo(tipX + 2, tipY + 4)
-    ctx.lineTo(buttX + 2, buttY + 4)
-    ctx.stroke()
-
-    // Maple shaft gradient
-    const cueGrad = ctx.createLinearGradient(tipX, tipY, buttX, buttY)
-    cueGrad.addColorStop(0, '#38bdf8') // chalk tip
-    cueGrad.addColorStop(0.03, '#f8fafc') // ferrule
-    cueGrad.addColorStop(0.06, '#f3d299') // maple shaft
-    cueGrad.addColorStop(0.62, '#d49a57')
-    cueGrad.addColorStop(0.66, '#27272a') // grip butt
-    cueGrad.addColorStop(1, '#18181b')
-
-    ctx.strokeStyle = cueGrad
-    ctx.lineWidth = 6
-    ctx.beginPath()
-    ctx.moveTo(tipX, tipY)
-    ctx.lineTo(buttX, buttY)
-    ctx.stroke()
-    ctx.restore()
+    drawTaperedCueStick(ctx, cueBall.x, cueBall.y, aim.angle, aim.pullDist, Boolean(aim.isOpponentCue))
   }
 
   ctx.restore()
@@ -425,21 +849,52 @@ function roundRect(
   ctx.closePath()
 }
 
+function buildBallsFromFrame(
+  frameData: Array<[number, number, number]> | undefined,
+  metaById: Map<number, SnookerBall>,
+): SnookerBall[] {
+  const out: SnookerBall[] = []
+  if (!Array.isArray(frameData)) return out
+  for (const entry of frameData) {
+    if (!Array.isArray(entry) || entry.length < 3) continue
+    const [id, x, y] = entry
+    const base = metaById.get(id)
+    if (base) {
+      out.push({ ...base, x, y, potted: false })
+    }
+  }
+  return out
+}
+
 export default function SnookerGame({ room, sendAction, onResign, dock }: MultiplayerGameProps) {
-  const state = room.gameState as SnookerState | undefined
+  const liveState = room.gameState as SnookerState | undefined
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
 
+  // Deferred display state so score/turn/respot only reveal AFTER the shot replay finishes rolling!
+  const [settledState, setSettledState] = useState<SnookerState | undefined>(liveState)
   const [angle, setAngle] = useState(0)
-  const [power, setPower] = useState(0.55)
+  const [power, setPower] = useState(0.5)
   const [spinX, setSpinX] = useState(0)
   const [spinY, setSpinY] = useState(0)
   const [aimLocked, setAimLocked] = useState(false)
   const [replaying, setReplaying] = useState(false)
+  const [replayBanner, setReplayBanner] = useState<string | null>(null)
   const [charging, setCharging] = useState(false)
   const [hoverSpot, setHoverSpot] = useState<{ x: number; y: number } | null>(null)
 
-  const lastPlayedSeqRef = useRef<number>(0)
-  const replayBallsRef = useRef<SnookerBall[] | null>(null)
+  const lastEnqueuedSeqRef = useRef<number>(liveState?.lastShot?.seq ?? 0)
+  const hasPendingShot = Boolean(
+    liveState?.lastShot && liveState.lastShot.seq > lastEnqueuedSeqRef.current,
+  )
+  const isAnimating = replaying || hasPendingShot
+  const state = isAnimating && settledState ? settledState : liveState ?? settledState
+  const replayQueueRef = useRef<Array<{ replay: ShotReplay; finalState: SnookerState }>>([])
+  const activeRafRef = useRef<number>(0)
+  const isRunningReplayRef = useRef<boolean>(false)
+  const cueRollRef = useRef<{ x: number; y: number }>({ x: 0.4, y: -0.3 })
+  const yourSeatRef = useRef<number>(room.yourSeat)
+  yourSeatRef.current = room.yourSeat
+
   const angleRef = useRef(angle)
   const powerRef = useRef(power)
   angleRef.current = angle
@@ -457,7 +912,343 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
     dir: 1 | -1
   } | null>(null)
 
-  const isMyTurn = !room.isSpectator && Boolean(state) && !state?.finished && room.yourSeat === state?.turn
+  const isMyTurn =
+    !room.isSpectator &&
+    !isAnimating &&
+    Boolean(state) &&
+    !state?.finished &&
+    room.yourSeat === state?.turn
+
+  // Keep settledState synced when idle (non-shot updates: place_cue, rematch, initial join)
+  useEffect(() => {
+    if (!liveState) return
+    const incomingSeq = liveState.lastShot?.seq ?? 0
+    // New match / rematch reset (seq went back to 0 or decreased)
+    if (incomingSeq < lastEnqueuedSeqRef.current) {
+      if (activeRafRef.current) {
+        window.cancelAnimationFrame(activeRafRef.current)
+        activeRafRef.current = 0
+      }
+      replayQueueRef.current = []
+      isRunningReplayRef.current = false
+      lastEnqueuedSeqRef.current = incomingSeq
+      setReplaying(false)
+      setReplayBanner(null)
+      setSettledState(liveState)
+      return
+    }
+    if (!isRunningReplayRef.current && replayQueueRef.current.length === 0 && incomingSeq === lastEnqueuedSeqRef.current) {
+      setSettledState(liveState)
+    }
+  }, [liveState])
+
+  // Start next queued shot replay with smooth 4-phase animation (aim_pull -> strike -> 60Hz lerped roll -> settle)
+  const pumpReplayQueue = useCallback(() => {
+    if (isRunningReplayRef.current) return
+    const nextItem = replayQueueRef.current.shift()
+    if (!nextItem) {
+      setReplaying(false)
+      setReplayBanner(null)
+      return
+    }
+
+    const { replay, finalState } = nextItem
+    const frames = Array.isArray(replay.frames) ? replay.frames : []
+    if (frames.length < 2) {
+      setSettledState(finalState)
+      pumpReplayQueue()
+      return
+    }
+
+    isRunningReplayRef.current = true
+    setReplaying(true)
+
+    const metaById = new Map<number, SnookerBall>()
+    for (const b of finalState.balls ?? []) metaById.set(b.id, b)
+
+    const eventMap = new Map<number, ShotEvent[]>()
+    for (const ev of replay.events ?? []) {
+      const arr = eventMap.get(ev.frame) ?? []
+      arr.push(ev)
+      eventMap.set(ev.frame, arr)
+    }
+
+    const isRemoteShooter =
+      replay.isBot || (replay.shooterSeat !== undefined && replay.shooterSeat !== yourSeatRef.current)
+    const shooterLabel = replay.shooterName || (replay.isBot ? '电脑对手' : '对手')
+
+    const aimPullDuration = isRemoteShooter ? (replay.isBot ? 1050 : 720) : 0
+    const strikeDuration = 105
+    const settleDuration = 260
+    const maxPull = 18 + Math.max(0.08, Math.min(1, replay.power)) * 68
+    const contactDist = finalState.ballR + 2
+
+    type AnimPhase = 'aim_pull' | 'strike' | 'roll' | 'settle'
+    let phase: AnimPhase = aimPullDuration > 0 ? 'aim_pull' : 'strike'
+    let phaseStartTs: number | null = null
+    let strikeSoundPlayed = false
+    let lastSoundFrame = -1
+    let prevCuePos: { x: number; y: number } | null = null
+    const droppingBalls: DroppingBall[] = []
+    const alreadyDropped = new Set<number>()
+
+    if (isRemoteShooter) {
+      setReplayBanner(`${replay.isBot ? '🤖 ' : ''}${shooterLabel} 正在瞄准出杆...`)
+    } else {
+      setReplayBanner(null)
+    }
+
+    const startBalls = buildBallsFromFrame(frames[0], metaById)
+    const cueStart = startBalls.find((b) => b.id === 0)
+    if (cueStart) prevCuePos = { x: cueStart.x, y: cueStart.y }
+
+    const maxFrame = frames.length - 1
+
+    const tick = (now: number) => {
+      if (phaseStartTs === null) {
+        phaseStartTs = now
+      }
+      const elapsed = Math.max(0, now - phaseStartTs)
+      const canvas = canvasRef.current
+      const ctx = canvas?.getContext('2d')
+
+      if (phase === 'aim_pull') {
+        const t = Math.min(1, elapsed / aimPullDuration)
+        // First 38%: calmly align cue into target angle; next 62%: smooth backswing with tiny human feather
+        const alignT = easeOutCubic(Math.min(1, t / 0.38))
+        const curAngle = replay.angle - (1 - alignT) * 0.14
+        let curPull = 18
+        if (t > 0.35) {
+          const pullT = (t - 0.35) / 0.65
+          const feather = pullT < 0.35 ? Math.sin((pullT / 0.35) * Math.PI) * 10 : 0
+          curPull = 18 + (maxPull - 18) * easeInOutCubic(pullT) + feather
+        }
+
+        if (ctx) {
+          drawBilliardTable(ctx, finalState, startBalls, {
+            showAim: true,
+            showGuide: true,
+            angle: curAngle,
+            pullDist: curPull,
+            locked: false,
+            spinY: replay.spinY,
+            isOpponentCue: true,
+            showPlaceGhost: false,
+            ghostX: 0,
+            ghostY: 0,
+            ghostValid: false,
+            cueRollX: cueRollRef.current.x,
+            cueRollY: cueRollRef.current.y,
+          })
+        }
+
+        if (t >= 1) {
+          phase = 'strike'
+          phaseStartTs = now
+        }
+        activeRafRef.current = window.requestAnimationFrame(tick)
+        return
+      }
+
+      if (phase === 'strike') {
+        const t = Math.min(1, elapsed / strikeDuration)
+        // Crisp accelerating thrust forward into the cue ball!
+        const thrust = t * t * t
+        const curPull = maxPull - (maxPull - contactDist) * thrust
+
+        if (!strikeSoundPlayed && t >= 0.85) {
+          strikeSoundPlayed = true
+          playCueStrike(replay.power)
+          if (isRemoteShooter) {
+            setReplayBanner(`${replay.isBot ? '🤖 ' : ''}${shooterLabel} 已出杆 · 走球中...`)
+          }
+        }
+
+        if (ctx) {
+          drawBilliardTable(ctx, finalState, startBalls, {
+            showAim: true,
+            showGuide: false,
+            angle: replay.angle,
+            pullDist: curPull,
+            locked: false,
+            spinY: replay.spinY,
+            isOpponentCue: isRemoteShooter,
+            showPlaceGhost: false,
+            ghostX: 0,
+            ghostY: 0,
+            ghostValid: false,
+            cueRollX: cueRollRef.current.x,
+            cueRollY: cueRollRef.current.y,
+          })
+        }
+
+        if (t >= 1) {
+          if (!strikeSoundPlayed) {
+            strikeSoundPlayed = true
+            playCueStrike(replay.power)
+          }
+          phase = 'roll'
+          phaseStartTs = now
+        }
+        activeRafRef.current = window.requestAnimationFrame(tick)
+        return
+      }
+
+      if (phase === 'roll') {
+        // Exact 60Hz continuous timeline with sub-frame linear interpolation (zero stutter on 60/75/120/144Hz!)
+        const fPos = Math.min(maxFrame, elapsed * 0.06)
+        const idx0 = Math.max(0, Math.min(maxFrame, Math.floor(fPos)))
+        const idx1 = Math.min(maxFrame, idx0 + 1)
+        const alpha = Math.max(0, Math.min(1, fPos - idx0))
+
+        // Trigger realistic billiard sound effects up to idx0
+        for (let f = lastSoundFrame + 1; f <= idx0; f++) {
+          const evs = eventMap.get(f)
+          if (!evs) continue
+          for (const ev of evs) {
+            if (ev.kind === 'pot') {
+              playPocketDrop()
+            } else if (ev.kind === 'rail') {
+              playRailThud(ev.intensity ?? 0.45)
+            } else {
+              playBallClack(ev.intensity ?? 0.55)
+            }
+          }
+        }
+        lastSoundFrame = idx0
+
+        const f0 = Array.isArray(frames[idx0]) ? frames[idx0] : []
+        const f1 = Array.isArray(frames[idx1]) ? frames[idx1] : f0
+        const nextPosMap = new Map<number, [number, number]>()
+        for (const entry of f1) {
+          if (Array.isArray(entry) && entry.length >= 3) {
+            nextPosMap.set(entry[0], [entry[1], entry[2]])
+          }
+        }
+
+        const rendered: SnookerBall[] = []
+        for (const entry of f0) {
+          if (!Array.isArray(entry) || entry.length < 3) continue
+          const [id, x0, y0] = entry
+          const base = metaById.get(id)
+          if (!base) continue
+          const next = nextPosMap.get(id)
+          if (next) {
+            const x = x0 + (next[0] - x0) * alpha
+            const y = y0 + (next[1] - y0) * alpha
+            rendered.push({ ...base, x, y, potted: false })
+            if (id === 0) {
+              if (prevCuePos) {
+                cueRollRef.current.x += (x - prevCuePos.x) / finalState.ballR
+                cueRollRef.current.y += (y - prevCuePos.y) / finalState.ballR
+              }
+              prevCuePos = { x, y }
+            }
+          } else {
+            // Ball dropped into a pocket between idx0 and idx1 -> launch smooth pocket-drop shrink animation!
+            if (!alreadyDropped.has(id)) {
+              alreadyDropped.add(id)
+              const pk = nearestPocket(x0, y0)
+              droppingBalls.push({
+                ball: base,
+                startX: x0,
+                startY: y0,
+                pocketX: pk.x,
+                pocketY: pk.y,
+                startTs: now,
+              })
+            }
+          }
+        }
+
+        if (ctx) {
+          drawBilliardTable(ctx, finalState, rendered, {
+            showAim: false,
+            showGuide: false,
+            angle: replay.angle,
+            pullDist: 0,
+            locked: false,
+            spinY: 0,
+            showPlaceGhost: false,
+            ghostX: 0,
+            ghostY: 0,
+            ghostValid: false,
+            cueRollX: cueRollRef.current.x,
+            cueRollY: cueRollRef.current.y,
+            dropping: droppingBalls,
+            nowTs: now,
+          })
+        }
+
+        if (fPos >= maxFrame) {
+          phase = 'settle'
+          phaseStartTs = now
+        }
+        activeRafRef.current = window.requestAnimationFrame(tick)
+        return
+      }
+
+      // Phase 4: brief natural resting settle before revealing next turn / respotted colors
+      const finalBalls = buildBallsFromFrame(frames[maxFrame], metaById)
+      if (ctx) {
+        drawBilliardTable(ctx, finalState, finalBalls, {
+          showAim: false,
+          showGuide: false,
+          angle: replay.angle,
+          pullDist: 0,
+          locked: false,
+          spinY: 0,
+          showPlaceGhost: false,
+          ghostX: 0,
+          ghostY: 0,
+          ghostValid: false,
+          cueRollX: cueRollRef.current.x,
+          cueRollY: cueRollRef.current.y,
+          dropping: droppingBalls,
+          nowTs: now,
+        })
+      }
+
+      if (elapsed < settleDuration) {
+        activeRafRef.current = window.requestAnimationFrame(tick)
+        return
+      }
+
+      // Shot finished cleanly! Reveal updated state and pump next queued shot if any.
+      activeRafRef.current = 0
+      isRunningReplayRef.current = false
+      setSettledState(finalState)
+      if (replayQueueRef.current.length > 0) {
+        pumpReplayQueue()
+      } else {
+        setReplaying(false)
+        setReplayBanner(null)
+      }
+    }
+
+    activeRafRef.current = window.requestAnimationFrame(tick)
+  }, [])
+
+  // Enqueue new shots by seq without ever aborting an in-progress animation!
+  useEffect(() => {
+    const seq = liveState?.lastShot?.seq ?? 0
+    if (!liveState?.lastShot || seq <= lastEnqueuedSeqRef.current) return
+    lastEnqueuedSeqRef.current = seq
+    replayQueueRef.current.push({ replay: liveState.lastShot, finalState: liveState })
+    pumpReplayQueue()
+  }, [liveState, pumpReplayQueue])
+
+  // Cancel rAF strictly on component unmount
+  useEffect(() => {
+    return () => {
+      if (activeRafRef.current) {
+        window.cancelAnimationFrame(activeRafRef.current)
+        activeRafRef.current = 0
+      }
+      replayQueueRef.current = []
+      isRunningReplayRef.current = false
+    }
+  }, [])
 
   const isValidCueHover = useCallback(
     (x: number, y: number): boolean => {
@@ -520,18 +1311,18 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
         startY,
         manualDrag: false,
         rafId: 0,
-        lastTs: performance.now(),
+        lastTs: 0,
         dir: 1 as 1 | -1,
       }
       chargeStateRef.current = cs
 
       const loop = (now: number) => {
         if (!chargeStateRef.current || chargeStateRef.current !== cs || !cs.active) return
-        const dt = Math.min(0.05, (now - cs.lastTs) / 1000)
+        if (cs.lastTs === 0) cs.lastTs = now
+        const dt = Math.min(0.05, Math.max(0, (now - cs.lastTs) / 1000))
         cs.lastTs = now
         if (!cs.manualDrag) {
-          // Smooth breathing oscillation: 10% -> 100% -> 10% (~1.25s per sweep)
-          let next = powerRef.current + cs.dir * dt * 0.72
+          let next = powerRef.current + cs.dir * dt * 0.68
           if (next >= 1) {
             next = 1
             cs.dir = -1
@@ -592,11 +1383,11 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
       } else if (e.code === 'ArrowLeft' && !chargeStateRef.current?.active) {
         e.preventDefault()
         setAimLocked(true)
-        setAngle((a) => a - 0.01)
+        setAngle((a) => a - (e.shiftKey ? 0.0025 : 0.008))
       } else if (e.code === 'ArrowRight' && !chargeStateRef.current?.active) {
         e.preventDefault()
         setAimLocked(true)
-        setAngle((a) => a + 0.01)
+        setAngle((a) => a + (e.shiftKey ? 0.0025 : 0.008))
       }
     }
     const onKeyUp = (e: KeyboardEvent) => {
@@ -616,111 +1407,37 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
     }
   }, [cancelCharge, isMyTurn, releaseCharge, replaying, startCharge, state])
 
-  // 60fps deterministic replay loop when a new shot arrives from Go backend
+  // Static / Aiming Canvas render when not actively replaying
   useEffect(() => {
-    if (!state?.lastShot || state.lastShot.seq === lastPlayedSeqRef.current) return
-    const replay = state.lastShot
-    lastPlayedSeqRef.current = replay.seq
-    if (!replay.frames || replay.frames.length < 2) return
-
-    setReplaying(true)
-    const metaById = new Map<number, SnookerBall>()
-    for (const b of state.balls) metaById.set(b.id, b)
-
-    const eventMap = new Map<number, ShotEvent[]>()
-    for (const ev of replay.events ?? []) {
-      const arr = eventMap.get(ev.frame) ?? []
-      arr.push(ev)
-      eventMap.set(ev.frame, arr)
-    }
-
-    let rafId = 0
-    const startTs = performance.now()
-    let lastSoundFrame = -1
-
-    const tick = (now: number) => {
-      const frameIdx = Math.min(replay.frames.length - 1, Math.floor((now - startTs) / 16.5))
-      const frameData = replay.frames[frameIdx]
-
-      // Trigger audio cues up to current frame
-      for (let f = lastSoundFrame + 1; f <= frameIdx; f++) {
-        const evs = eventMap.get(f)
-        if (!evs) continue
-        for (const ev of evs) {
-          if (ev.kind === 'pot') playCapturePop()
-          else playStepTick()
-        }
-      }
-      lastSoundFrame = frameIdx
-
-      const present = new Set<number>()
-      const rendered: SnookerBall[] = []
-      for (const [id, x, y] of frameData) {
-        present.add(id)
-        const base = metaById.get(id)
-        if (base) {
-          rendered.push({ ...base, x, y, potted: false })
-        }
-      }
-      replayBallsRef.current = rendered
-
-      const canvas = canvasRef.current
-      if (canvas) {
-        const ctx = canvas.getContext('2d')
-        if (ctx) {
-          drawBilliardTable(ctx, state, rendered, {
-            showAim: false,
-            angle: replay.angle,
-            power: replay.power,
-            locked: false,
-            showPlaceGhost: false,
-            ghostX: 0,
-            ghostY: 0,
-            ghostValid: false,
-          })
-        }
-      }
-
-      if (frameIdx < replay.frames.length - 1) {
-        rafId = window.requestAnimationFrame(tick)
-      } else {
-        replayBallsRef.current = null
-        setReplaying(false)
-      }
-    }
-
-    rafId = window.requestAnimationFrame(tick)
-    return () => {
-      window.cancelAnimationFrame(rafId)
-      replayBallsRef.current = null
-      setReplaying(false)
-    }
-  }, [state])
-
-  // Static / Aiming Canvas render
-  useEffect(() => {
-    if (!state || replaying) return
+    if (!state || isAnimating) return
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
     const canPlace = isMyTurn && state.phase === 'place_cue'
-    const canAim = isMyTurn && (state.phase === 'aim' || (state.phase === 'place_cue' && !state.balls[0]?.potted && !hoverSpot))
+    const canAim =
+      isMyTurn &&
+      (state.phase === 'aim' || (state.phase === 'place_cue' && !state.balls[0]?.potted && !hoverSpot))
     const gx = hoverSpot?.x ?? state.baulkX - 36
     const gy = hoverSpot?.y ?? state.tableH / 2
+    const pullDist = 18 + power * 68
 
     drawBilliardTable(ctx, state, state.balls, {
       showAim: canAim && !canPlace,
+      showGuide: canAim && !canPlace,
       angle,
-      power,
+      pullDist,
       locked: aimLocked,
+      spinY,
       showPlaceGhost: canPlace && Boolean(hoverSpot),
       ghostX: gx,
       ghostY: gy,
       ghostValid: canPlace && Boolean(hoverSpot) && isValidCueHover(gx, gy),
+      cueRollX: cueRollRef.current.x,
+      cueRollY: cueRollRef.current.y,
     })
-  }, [aimLocked, angle, hoverSpot, isMyTurn, isValidCueHover, power, replaying, state])
+  }, [aimLocked, angle, hoverSpot, isAnimating, isMyTurn, isValidCueHover, power, spinY, state])
 
   const clientToTable = (e: React.MouseEvent<HTMLCanvasElement>): { x: number; y: number } | null => {
     const canvas = canvasRef.current
@@ -746,7 +1463,6 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
     if (chargeStateRef.current?.active) {
       const ch = chargeStateRef.current
       if (ch.source === 'canvas') {
-        // If user deliberately pulls mouse >22px, seamlessly switch to manual pull-back drag!
         if (!ch.manualDrag && Math.hypot(pt.x - ch.startX, pt.y - ch.startY) > 22) {
           ch.manualDrag = true
         }
@@ -783,13 +1499,11 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
     }
 
     if (e.button === 2) {
-      // Right-click cancels charging or unlocks aim
       cancelCharge()
       setAimLocked(false)
       return
     }
 
-    // Left-button press locks current angle and starts smooth hold-to-charge oscillation!
     const cue = state.balls[0]
     const currentAngle = aimLocked ? angle : Math.atan2(pt.y - cue.y, pt.x - cue.x)
     startCharge('canvas', currentAngle, pt.x, pt.y)
@@ -805,13 +1519,13 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
     if (!isMyTurn || replaying || !state || state.phase !== 'aim') return
     e.preventDefault()
     setAimLocked(true)
-    setAngle((a) => a + (e.deltaY > 0 ? 0.007 : -0.007))
+    setAngle((a) => a + (e.deltaY > 0 ? 0.0055 : -0.0055))
   }
 
   const handleSpinClick = (e: React.MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect()
     const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1
-    const ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1) // +1 top (高杆), -1 bottom (低杆)
+    const ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1)
     const mag = Math.hypot(nx, ny)
     const scale = mag > 0.85 ? 0.85 / mag : 1
     setSpinX(Math.round(nx * scale * 100) / 100)
@@ -830,6 +1544,8 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
   const totalH = state.tableH + RAIL * 2
   const p0 = room.seats[0]
   const p1 = room.seats[1]
+  const activeSeatObj = room.seats[state.turn]
+  const waitingForBot = !isMyTurn && !state.finished && Boolean(activeSeatObj?.isBot)
 
   const spinLabel =
     Math.abs(spinX) < 0.15 && Math.abs(spinY) < 0.15
@@ -842,8 +1558,10 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
   const powerColorClass =
     powerPct < 45 ? 'bg-emerald-500' : powerPct < 78 ? 'bg-amber-500' : 'bg-red-500'
 
+  const snookerColors = state.balls.filter((b) => b.kind === 'color')
+
   const boardElement = (
-    <div className="relative flex h-full w-full flex-col items-center justify-center gap-2">
+    <div className="relative flex h-full w-full flex-col items-center justify-center gap-1.5">
       {/* Live On-Table Hold-to-Charge Power HUD */}
       {charging && (
         <div className="pointer-events-none absolute top-3 z-20 flex w-72 flex-col gap-1 rounded-xl border border-white/25 bg-zinc-950/90 px-3.5 py-2 text-white shadow-xl backdrop-blur-sm">
@@ -863,6 +1581,16 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
         </div>
       )}
 
+      {/* Subtle opponent/AI cueing & thinking indicator */}
+      {!charging && (replayBanner || waitingForBot) && (
+        <div className="pointer-events-none absolute top-3 z-20 flex items-center gap-1.5 rounded-full border border-white/20 bg-zinc-950/80 px-3.5 py-1 text-xs font-semibold text-white shadow-lg backdrop-blur-sm">
+          {waitingForBot && !replayBanner && <Bot className="h-3.5 w-3.5 text-amber-300" />}
+          <span>
+            {replayBanner || `${activeSeatObj?.nickname ?? '电脑对手'} 正在观察球路思考中...`}
+          </span>
+        </div>
+      )}
+
       <canvas
         ref={canvasRef}
         width={totalW}
@@ -875,17 +1603,59 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
         }}
         onContextMenu={(e) => e.preventDefault()}
         onWheel={handleWheel}
-        className="max-h-[calc(100vh-118px)] w-full max-w-full rounded-2xl shadow-lg"
+        className="max-h-[calc(100vh-146px)] w-full max-w-full rounded-2xl shadow-xl"
         style={{
           aspectRatio: `${totalW} / ${totalH}`,
           cursor: isMyTurn && !replaying ? (state.phase === 'place_cue' ? 'copy' : 'crosshair') : 'default',
         }}
       />
-      <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-muted-foreground">
-        <span>
+
+      {/* Compact Live Table Ball Status Rack & Control Hint */}
+      <div className="flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
+        <div className="flex items-center gap-2">
+          {state.mode !== '8ball' ? (
+            <>
+              <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                <span className="inline-block h-3 w-3 rounded-full bg-red-600 shadow-inner" />
+                红球 ×{state.remainingRed}
+              </span>
+              <span className="text-muted-foreground/50">|</span>
+              <div className="flex items-center gap-1">
+                {snookerColors.map((cb) => {
+                  const isCurrentClear = state.targetType === 'clear' && state.clearColor === cb.value
+                  return (
+                    <span
+                      key={cb.id}
+                      title={COLOR_LABELS[cb.value]}
+                      className={`inline-flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-bold text-white shadow-sm ${
+                        cb.potted ? 'opacity-20' : ''
+                      } ${isCurrentClear ? 'ring-2 ring-amber-400 ring-offset-1' : ''}`}
+                      style={{ backgroundColor: cb.color }}
+                    >
+                      {cb.value}
+                    </span>
+                  )
+                })}
+              </div>
+            </>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <span className="font-medium text-foreground">余球：</span>
+              <span className="text-amber-700">全色 {state.balls.filter((b) => b.kind === 'solid' && !b.potted).length}</span>
+              <span>·</span>
+              <span className="text-blue-700">花色 {state.balls.filter((b) => b.kind === 'stripe' && !b.potted).length}</span>
+              <span>·</span>
+              <span className={state.balls.some((b) => b.kind === 'eight' && !b.potted) ? 'font-bold text-foreground' : 'line-through opacity-40'}>
+                黑八
+              </span>
+            </div>
+          )}
+        </div>
+
+        <span className="truncate">
           {state.phase === 'place_cue'
             ? '👆 移动鼠标在绿框区域内点击即可放置白球'
-            : '🎯 移动瞄准 · 长按左键 / 空格键自动蓄力松手出杆（右键或 Esc 取消）· 滚轮/方向键微调角度'}
+            : '🎯 移动瞄准 · 长按左键/空格蓄力出杆（右键/Esc取消）· 滚轮/方向键微调'}
         </span>
       </div>
     </div>
@@ -909,7 +1679,11 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
               : '请在左侧半圆 D 区内点击摆放白球'
             : targetDescription(state)
         }
-        waitingText={`等待 ${room.seats[state.turn]?.nickname ?? '对手'} 瞄准击球...`}
+        waitingText={
+          replaying
+            ? '走球回放中，请稍候...'
+            : `等待 ${activeSeatObj?.nickname ?? '对手'} 观察球路与瞄准...`
+        }
         finishedText={room.summary}
         turnKey={`${state.turn}-${state.phase}-${state.lastShot?.seq ?? 0}`}
       />
@@ -966,9 +1740,16 @@ export default function SnookerGame({ room, sendAction, onResign, dock }: Multip
                 className="h-14 w-14 cursor-pointer select-none"
               >
                 <title>点击白球任意位置设置高杆/低杆/左右塞</title>
-                <circle cx={32} cy={32} r={29} fill="#ffffff" stroke="#a1a1aa" strokeWidth={2} />
-                <line x1={32} y1={8} x2={32} y2={56} stroke="#e4e4e7" strokeWidth={1} />
-                <line x1={8} y1={32} x2={56} y2={32} stroke="#e4e4e7" strokeWidth={1} />
+                <defs>
+                  <radialGradient id="spinBallGrad" cx="35%" cy="32%" r="65%">
+                    <stop offset="0%" stopColor="#ffffff" />
+                    <stop offset="75%" stopColor="#f1ece0" />
+                    <stop offset="100%" stopColor="#d4cec0" />
+                  </radialGradient>
+                </defs>
+                <circle cx={32} cy={32} r={29} fill="url(#spinBallGrad)" stroke="#a1a1aa" strokeWidth={2} />
+                <line x1={32} y1={8} x2={32} y2={56} stroke="#d4d4d8" strokeWidth={1} />
+                <line x1={8} y1={32} x2={56} y2={32} stroke="#d4d4d8" strokeWidth={1} />
                 <circle cx={32 + spinX * 22} cy={32 - spinY * 22} r={5} fill="#dc2626" />
               </svg>
               <button

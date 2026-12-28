@@ -59,6 +59,7 @@ type SeatPlayer struct {
 	IsBot    bool   `json:"isBot"`
 	Ready    bool   `json:"ready"`
 	Online   bool   `json:"online"`
+	Left     bool   `json:"left,omitempty"`
 }
 
 // SpectatorInfo identifies a player currently watching a match.
@@ -98,6 +99,11 @@ type MatchEngine interface {
 // TickerEngine is an optional interface for matches requiring periodic 1-second server ticks (e.g. round timers).
 type TickerEngine interface {
 	OnTick(now time.Time) (ActionResult, bool)
+}
+
+// BotDelayProvider is an optional interface for matches whose bots should wait for client animations/thinking time.
+type BotDelayProvider interface {
+	NextBotDelay() time.Duration
 }
 
 // GameModule is the plugin interface every mini-game implements.

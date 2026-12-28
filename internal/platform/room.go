@@ -328,7 +328,7 @@ func (rm *RoomManager) destroyRoomLocked(code string, r *room) []string {
 	rm.stopRoomTimersLocked(r)
 	var notify []string
 	for _, s := range r.Seats {
-		if !s.IsBot {
+		if !s.IsBot && !s.Left && rm.playerRoom[s.PlayerID] == code {
 			delete(rm.playerRoom, s.PlayerID)
 			notify = append(notify, s.PlayerID)
 		}
@@ -360,7 +360,7 @@ func (rm *RoomManager) OnPlayerConnect(p store.Player) {
 		if existing, ok := rm.rooms[activeCode]; ok {
 			r = existing
 			for i := range r.Seats {
-				if r.Seats[i].PlayerID == p.ID {
+				if r.Seats[i].PlayerID == p.ID && !r.Seats[i].Left {
 					r.Seats[i].Online = true
 					r.Seats[i].Nickname = p.Nickname
 					r.Seats[i].SeatTag = p.Seat
@@ -587,7 +587,7 @@ func (rm *RoomManager) JoinRoom(p store.Player, code string, spectate bool) erro
 	// Rejoin if already seated in this room.
 	if existingCode := rm.playerRoom[p.ID]; existingCode == code {
 		for i := range r.Seats {
-			if r.Seats[i].PlayerID == p.ID {
+			if r.Seats[i].PlayerID == p.ID && !r.Seats[i].Left {
 				r.Seats[i].Online = true
 				r.Seats[i].Nickname = p.Nickname
 			}
@@ -830,7 +830,7 @@ func (rm *RoomManager) leaveRoomLocked(playerID string) ([]roomPush, []string) {
 		r.addSystemChat(fmt.Sprintf("%s 离开了房间", leaver.Nickname))
 	}
 
-	// Remove player from seat list if waiting/finished, or mark offline if still playing multi-player.
+	// Remove player from seat list if waiting/finished, or mark offline & left if still playing multi-player.
 	if r.Status != RoomPlaying {
 		r.Seats = append(r.Seats[:seatIdx], r.Seats[seatIdx+1:]...)
 		for i := range r.Seats {
@@ -840,13 +840,14 @@ func (rm *RoomManager) leaveRoomLocked(playerID string) ([]roomPush, []string) {
 		r.addSystemChat(fmt.Sprintf("%s 离开了房间", leaver.Nickname))
 	} else {
 		r.Seats[seatIdx].Online = false
+		r.Seats[seatIdx].Left = true
 	}
 
-	// Count remaining human seats.
+	// Count remaining human seats still in this room.
 	humanCount := 0
 	var nextHost string
 	for _, s := range r.Seats {
-		if !s.IsBot && (r.Status != RoomPlaying || s.Online) {
+		if !s.IsBot && !s.Left && (r.Status != RoomPlaying || s.Online) {
 			humanCount++
 			if nextHost == "" {
 				nextHost = s.PlayerID
@@ -862,7 +863,7 @@ func (rm *RoomManager) leaveRoomLocked(playerID string) ([]roomPush, []string) {
 			notify = append(notify, specID)
 		}
 		for _, s := range r.Seats {
-			if !s.IsBot {
+			if !s.IsBot && !s.Left && rm.playerRoom[s.PlayerID] == code {
 				delete(rm.playerRoom, s.PlayerID)
 				notify = append(notify, s.PlayerID)
 			}
@@ -1182,7 +1183,7 @@ func (rm *RoomManager) RequestRematch(playerID string) error {
 	}
 	isSeated := false
 	for _, s := range r.Seats {
-		if s.PlayerID == playerID {
+		if s.PlayerID == playerID && !s.Left {
 			isSeated = true
 			break
 		}
@@ -1194,7 +1195,12 @@ func (rm *RoomManager) RequestRematch(playerID string) error {
 
 	r.RematchVotes[playerID] = true
 	allHumansVoted := true
+	activeSeatsCount := 0
 	for _, s := range r.Seats {
+		if s.Left {
+			continue
+		}
+		activeSeatsCount++
 		if !s.IsBot && !r.RematchVotes[s.PlayerID] {
 			allHumansVoted = false
 			break
@@ -1202,7 +1208,15 @@ func (rm *RoomManager) RequestRematch(playerID string) error {
 	}
 
 	var started bool
-	if allHumansVoted && len(r.Seats) >= r.Module.Meta().MinPlayers {
+	if allHumansVoted && activeSeatsCount >= r.Module.Meta().MinPlayers {
+		// Drop players who left mid-match before rotating seats for the new round.
+		kept := make([]SeatPlayer, 0, activeSeatsCount)
+		for _, s := range r.Seats {
+			if !s.Left {
+				kept = append(kept, s)
+			}
+		}
+		r.Seats = kept
 		// Rotate seats so Black/White or turn order alternates fairly each rematch.
 		if len(r.Seats) >= 2 {
 			first := r.Seats[0]
@@ -1371,6 +1385,14 @@ func (rm *RoomManager) scheduleBotIfNeeded(code string) {
 		r.BotTimer.Stop()
 	}
 	delay := rm.botStepDelay
+	// Keep fast test delays (<= 50ms) unaffected while honoring game-specific human-paced delays in live play.
+	if delay > 50*time.Millisecond {
+		if dp, ok := r.Engine.(BotDelayProvider); ok {
+			if custom := dp.NextBotDelay(); custom > 0 {
+				delay = custom
+			}
+		}
+	}
 	r.BotTimer = time.AfterFunc(delay, func() {
 		rm.runBotTurn(code)
 	})
@@ -1506,7 +1528,8 @@ func (rm *RoomManager) collectRoomPushesLocked(r *room) []roomPush {
 
 	var pushes []roomPush
 	for _, s := range r.Seats {
-		if s.IsBot {
+		// Never push room_state back to bots or players who explicitly left this room.
+		if s.IsBot || s.Left || rm.playerRoom[s.PlayerID] != r.Code {
 			continue
 		}
 		snap := base

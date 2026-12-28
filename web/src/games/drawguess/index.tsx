@@ -45,6 +45,7 @@ interface DrawGuessState {
   wordLength: number
   secretWord?: string
   wordChoices?: string[]
+  wordChoiceMeta?: string[]
   strokes: Stroke[]
   scores: number[]
   guessedSeats: number[]
@@ -102,7 +103,7 @@ function renderStrokes(ctx: CanvasRenderingContext2D, strokes: Stroke[], liveStr
     ctx.restore()
   }
 
-  for (const s of strokes) drawOne(s)
+  for (const s of strokes ?? []) drawOne(s)
   if (liveStroke) drawOne(liveStroke)
 }
 
@@ -120,30 +121,37 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
   const liveStrokeRef = useRef<Stroke | null>(null)
   const prevFeedLenRef = useRef(0)
 
+  const safeStrokes = state?.strokes ?? []
+  const safeFeed = state?.feed ?? []
+  const safeGuessedSeats = state?.guessedSeats ?? []
+  const safeScores = state?.scores ?? []
+  const safeSeats = room.seats ?? []
+
   const isDrawer = !room.isSpectator && Boolean(state) && room.yourSeat === state?.drawerSeat
   const canDraw = isDrawer && state?.phase === 'drawing'
-  const iGuessed = Boolean(state?.guessedSeats.includes(room.yourSeat))
+  const iGuessed = safeGuessedSeats.includes(room.yourSeat)
 
   // Sound effect when someone guesses right
   useEffect(() => {
     if (!state) return
-    if (state.feed.length > prevFeedLenRef.current) {
-      const latest = state.feed[state.feed.length - 1]
+    if (safeFeed.length > prevFeedLenRef.current) {
+      const latest = safeFeed[safeFeed.length - 1]
       if (latest?.correct) {
         playCapturePop()
       }
     }
-    prevFeedLenRef.current = state.feed.length
-    feedEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [state?.feed.length])
+    prevFeedLenRef.current = safeFeed.length
+    const vp = feedEndRef.current?.closest('[data-radix-scroll-area-viewport]') as HTMLElement | null
+    if (vp) vp.scrollTop = vp.scrollHeight
+  }, [safeFeed.length])
 
   // Render canvas strokes whenever server strokes update
   useEffect(() => {
     if (!state || !canvasRef.current) return
     const ctx = canvasRef.current.getContext('2d')
     if (!ctx) return
-    renderStrokes(ctx, state.strokes, liveStrokeRef.current)
-  }, [state?.strokes, state?.phase])
+    renderStrokes(ctx, safeStrokes, liveStrokeRef.current)
+  }, [safeStrokes, state?.phase])
 
   const toCanvasCoord = (clientX: number, clientY: number): [number, number] | null => {
     const canvas = canvasRef.current
@@ -158,7 +166,7 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
     if (!state || !canvasRef.current) return
     const ctx = canvasRef.current.getContext('2d')
     if (!ctx) return
-    renderStrokes(ctx, state.strokes, liveStrokeRef.current)
+    renderStrokes(ctx, safeStrokes, liveStrokeRef.current)
   }
 
   const beginDraw = (clientX: number, clientY: number) => {
@@ -213,9 +221,9 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
     )
   }
 
-  const drawerName = room.seats[state.drawerSeat]?.nickname ?? '画手'
-  const sortedSeats = room.seats
-    .map((s) => ({ ...s, score: state.scores[s.seat] ?? 0 }))
+  const drawerName = safeSeats[state.drawerSeat]?.nickname ?? '画手'
+  const sortedSeats = safeSeats
+    .map((s) => ({ ...s, score: safeScores[s.seat] ?? 0 }))
     .sort((a, b) => b.score - a.score)
 
   const boardElement = (
@@ -280,7 +288,7 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
         {state.phase === 'choosing' && (
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-background/85 p-6 text-center backdrop-blur-sm">
             {isDrawer && state.wordChoices ? (
-              <div className="max-w-md space-y-4">
+              <div className="max-w-lg space-y-4">
                 <div className="flex items-center justify-center gap-2 text-lg font-extrabold">
                   <Sparkles className="h-5 w-5 text-amber-500" />
                   轮到你当灵魂画手！请选一个题目（{state.secondsLeft}s）
@@ -290,10 +298,15 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
                     <Button
                       key={w}
                       size="lg"
-                      className="h-14 text-base font-bold"
+                      className="flex h-auto min-h-[68px] flex-col gap-0.5 px-3 py-2.5 text-base font-bold"
                       onClick={() => sendAction('pick_word', { index: idx })}
                     >
-                      {w}
+                      <span>{w}</span>
+                      {state.wordChoiceMeta?.[idx] && (
+                        <span className="text-[11px] font-normal opacity-80">
+                          {state.wordChoiceMeta[idx]}
+                        </span>
+                      )}
                     </Button>
                   ))}
                 </div>
@@ -372,7 +385,7 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
                 size="sm"
                 variant="outline"
                 className="h-7 px-2 text-xs"
-                disabled={state.strokes.length === 0}
+                disabled={safeStrokes.length === 0}
                 onClick={() => sendAction('undo_stroke')}
               >
                 <Undo2 className="mr-1 h-3.5 w-3.5" />
@@ -382,7 +395,7 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
                 size="sm"
                 variant="destructive"
                 className="h-7 px-2 text-xs"
-                disabled={state.strokes.length === 0}
+                disabled={safeStrokes.length === 0}
                 onClick={() => sendAction('clear_canvas')}
               >
                 <Trash2 className="mr-1 h-3.5 w-3.5" />
@@ -434,26 +447,31 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
       <div className="rounded-xl border bg-card p-2.5 shadow-sm">
         <div className="mb-1.5 flex items-center justify-between text-xs font-semibold text-muted-foreground">
           <span>实时积分榜</span>
-          <span>共 {room.seats.length} 人</span>
+          <span>共 {safeSeats.filter((s) => !s.left).length} 人在线</span>
         </div>
         <div className="grid grid-cols-2 gap-1.5">
           {sortedSeats.map((s) => {
             const drawingNow = s.seat === state.drawerSeat && !state.finished
-            const solvedNow = state.guessedSeats.includes(s.seat)
+            const solvedNow = safeGuessedSeats.includes(s.seat)
             return (
               <div
                 key={s.playerId}
                 className={`flex items-center justify-between rounded-md border px-2 py-1 text-xs ${
-                  drawingNow
-                    ? 'border-emerald-400 bg-emerald-50 font-semibold'
-                    : solvedNow
-                      ? 'border-amber-300 bg-amber-50/70'
-                      : 'bg-muted/30'
+                  s.left
+                    ? 'bg-muted/20 text-muted-foreground opacity-60'
+                    : drawingNow
+                      ? 'border-emerald-400 bg-emerald-50 font-semibold'
+                      : solvedNow
+                        ? 'border-amber-300 bg-amber-50/70'
+                        : 'bg-muted/30'
                 }`}
               >
                 <span className="flex items-center gap-1 truncate">
                   {drawingNow ? '🎨' : solvedNow ? <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-600" /> : null}
-                  <span className="truncate">{s.nickname}</span>
+                  <span className="truncate">
+                    {s.nickname}
+                    {s.left ? '(已离场)' : ''}
+                  </span>
                 </span>
                 <span className="font-mono font-bold">{s.score}</span>
               </div>
@@ -467,7 +485,7 @@ export default function DrawGuessGame({ room, sendAction, dock }: MultiplayerGam
         <div className="mb-1.5 text-xs font-semibold text-muted-foreground">猜词大厅</div>
         <ScrollArea className="min-h-0 flex-1 rounded-md border bg-muted/30 p-2">
           <div className="space-y-1.5 text-xs">
-            {state.feed.map((item) => (
+            {safeFeed.map((item) => (
               <div
                 key={item.id}
                 className={

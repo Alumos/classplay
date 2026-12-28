@@ -47,6 +47,8 @@ export default function App() {
   const [notice, setNotice] = useState<{ kind: 'error' | 'info'; text: string } | null>(null)
 
   const wsRef = useRef<WSClient | null>(null)
+  const leftRoomCodeRef = useRef<string | null>(null)
+  const pendingLeaveRef = useRef(false)
 
   const showNotice = useCallback((text: string, kind: 'error' | 'info' = 'error') => {
     setNotice({ kind, text })
@@ -115,7 +117,13 @@ export default function App() {
 
     const client = new WSClient({
       session,
-      onStatusChange: setWsStatus,
+      onStatusChange: (status) => {
+        setWsStatus(status)
+        if (status === 'connected' && pendingLeaveRef.current) {
+          pendingLeaveRef.current = false
+          client.send('leave_room')
+        }
+      },
       onMessage: (env: WSEnvelope) => {
         switch (env.type) {
           case 'lobby_snapshot': {
@@ -143,6 +151,10 @@ export default function App() {
           case 'room_state': {
             const snap = env.payload as RoomSnapshot
             if (snap) {
+              // Ignore stale in-flight room_state packets for a room the student just left.
+              if (leftRoomCodeRef.current && snap.code === leftRoomCodeRef.current) {
+                break
+              }
               setQueuedGameId(null)
               setRoom(snap)
               setActiveGameId(snap.gameId)
@@ -151,6 +163,7 @@ export default function App() {
           }
           case 'room_closed': {
             const p = env.payload as { reason?: string }
+            leftRoomCodeRef.current = null
             setRoom(null)
             if (p?.reason) showNotice(p.reason, 'info')
             break
@@ -211,12 +224,29 @@ export default function App() {
         setProfileOpen(true)
         return
       }
+      if (type === 'create_room' || type === 'join_room' || type === 'quick_match') {
+        leftRoomCodeRef.current = null
+        pendingLeaveRef.current = false
+      }
       const ok = wsRef.current?.send(type, payload)
       if (!ok) {
         showNotice('正在连接联机服务，请稍候 1 秒再试')
       }
     },
     [session, showNotice],
+  )
+
+  const leaveActiveRoom = useCallback(
+    (targetRoom: RoomSnapshot | null) => {
+      if (!targetRoom) return
+      leftRoomCodeRef.current = targetRoom.code
+      const sent = wsRef.current?.send('leave_room')
+      if (!sent) {
+        pendingLeaveRef.current = true
+      }
+      setRoom(null)
+    },
+    [],
   )
 
   const openAdmin = () => {
@@ -243,10 +273,7 @@ export default function App() {
       exitAdmin()
       return
     }
-    if (room) {
-      sendWS('leave_room')
-      setRoom(null)
-    }
+    leaveActiveRoom(room)
     setActiveGameId(null)
   }
 
@@ -412,10 +439,7 @@ export default function App() {
               sendWS('create_room', { gameId, isPublic, options })
             }
             onJoinRoom={(code, spectate) => sendWS('join_room', { code, spectate })}
-            onLeaveRoom={() => {
-              sendWS('leave_room')
-              setRoom(null)
-            }}
+            onLeaveRoom={() => leaveActiveRoom(room)}
             onToggleReady={() => sendWS('toggle_ready')}
             onAddBot={() => sendWS('add_bot')}
             onRemoveBot={(seat) => sendWS('remove_bot', { seat })}

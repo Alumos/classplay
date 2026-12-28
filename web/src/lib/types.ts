@@ -137,6 +137,7 @@ export interface SeatPlayer {
   isBot: boolean
   ready: boolean
   online: boolean
+  left?: boolean
 }
 
 export interface SpectatorInfo {
