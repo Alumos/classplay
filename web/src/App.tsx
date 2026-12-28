@@ -58,6 +58,18 @@ export default function App() {
     return () => window.clearTimeout(t)
   }, [notice])
 
+  // Prevent students from accidentally closing the classroom browser tab (Chrome 109+ native confirmation).
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      const msg = '确定要关闭课堂小游厅页面吗？关闭后需要重新输入内网地址打开。'
+      e.returnValue = msg
+      return msg
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [])
+
   const refreshServerBootstrap = useCallback(async () => {
     const [srvInfo, lobbySnap] = await Promise.all([fetchServerInfo(), fetchLobby()])
     setInfo(srvInfo)
