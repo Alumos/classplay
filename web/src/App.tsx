@@ -6,7 +6,7 @@ import { GameLobby } from '@/components/lobby/GameLobby'
 import { LeaderboardDialog } from '@/components/lobby/LeaderboardDialog'
 import { ProfileDialog } from '@/components/lobby/ProfileDialog'
 import { MultiplayerHub } from '@/components/multiplayer/MultiplayerHub'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { getGameVisual } from '@/games/registry'
@@ -54,7 +54,7 @@ export default function App() {
 
   useEffect(() => {
     if (!notice) return
-    const t = window.setTimeout(() => setNotice(null), 5000)
+    const t = window.setTimeout(() => setNotice(null), 4500)
     return () => window.clearTimeout(t)
   }, [notice])
 
@@ -65,7 +65,6 @@ export default function App() {
     document.title = srvInfo.title || 'ClassPlay · 课堂小游厅'
   }, [])
 
-  // Load initial server info and validate stored player session.
   useEffect(() => {
     let cancelled = false
     const boot = async () => {
@@ -99,7 +98,6 @@ export default function App() {
     }
   }, [refreshServerBootstrap, showNotice])
 
-  // Manage WebSocket connection whenever player session is ready.
   useEffect(() => {
     if (!session) return
 
@@ -170,7 +168,6 @@ export default function App() {
   const announcement = liveControl ? liveControl.announcement : info?.announcement || ''
   const games = liveControl?.games ?? info?.games ?? []
 
-  // If teacher disables the game currently being viewed, return cleanly to lobby.
   useEffect(() => {
     if (!activeGameId || games.length === 0) return
     const stillEnabled = games.some((g) => g.id === activeGameId)
@@ -185,6 +182,16 @@ export default function App() {
     () => games.find((g) => g.id === activeGameId) ?? null,
     [games, activeGameId],
   )
+
+  // Activate 16:9 zero-scroll fixed-height viewport mode when inside any solo game or active/finished multiplayer match.
+  const inGameStage =
+    !adminMode &&
+    !paused &&
+    Boolean(activeGame) &&
+    (activeGame?.kind === 'solo' ||
+      (room !== null &&
+        room.gameId === activeGame?.id &&
+        (room.status === 'playing' || room.status === 'finished')))
 
   const sendWS = useCallback(
     (type: string, payload?: unknown) => {
@@ -244,7 +251,11 @@ export default function App() {
   const SoloComponent = activeVisual?.SoloComponent
 
   return (
-    <div className="flex min-h-screen flex-col bg-muted/20">
+    <div
+      className={`flex flex-col bg-muted/25 ${
+        inGameStage ? 'min-h-screen lg:h-screen lg:overflow-hidden' : 'min-h-screen'
+      }`}
+    >
       <AppHeader
         info={info}
         title={title}
@@ -252,23 +263,55 @@ export default function App() {
         wsStatus={wsStatus}
         activeGame={activeGame}
         adminMode={adminMode}
+        compact={inGameStage}
         onBackToLobby={handleBackToLobby}
         onOpenAdmin={openAdmin}
         onOpenProfile={() => setProfileOpen(true)}
         onOpenLeaderboard={setLeaderboardGame}
       />
 
-      <main className="container max-w-6xl flex-1 py-6">
-        {/* Live Teacher Announcement Banner */}
-        {!adminMode && announcement && (
-          <Alert className="mb-4 border-amber-300 bg-amber-50 text-amber-950">
-            <Megaphone className="h-4 w-4 text-amber-700" />
-            <AlertTitle>教师公告</AlertTitle>
-            <AlertDescription>{announcement}</AlertDescription>
-          </Alert>
-        )}
+      {/* Compact single-line announcement bar */}
+      {!adminMode && announcement && (
+        <div className="shrink-0 border-b border-amber-300 bg-amber-50 px-4 py-1.5 text-center text-xs font-medium text-amber-950">
+          <span className="inline-flex items-center gap-1.5">
+            <Megaphone className="h-3.5 w-3.5 text-amber-700" />
+            <strong>教师公告：</strong>
+            {announcement}
+          </span>
+        </div>
+      )}
 
-        {!adminMode && notice && (
+      {/* Floating notice toast inside game stage so it never shifts board height */}
+      {!adminMode && notice && inGameStage && (
+        <div className="pointer-events-none fixed left-1/2 top-14 z-40 w-[92%] max-w-md -translate-x-1/2">
+          <Alert
+            variant={notice.kind === 'error' ? 'destructive' : 'default'}
+            className="pointer-events-auto flex items-center justify-between bg-background/95 py-2 shadow-lg backdrop-blur"
+          >
+            <div className="flex items-center gap-2 text-xs">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <AlertDescription>{notice.text}</AlertDescription>
+            </div>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6 shrink-0"
+              onClick={() => setNotice(null)}
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </Alert>
+        </div>
+      )}
+
+      <main
+        className={
+          inGameStage
+            ? 'mx-auto flex w-full max-w-[1600px] flex-1 flex-col p-2.5 sm:p-3 lg:min-h-0 lg:overflow-hidden'
+            : 'container max-w-6xl flex-1 py-5'
+        }
+      >
+        {!adminMode && notice && !inGameStage && (
           <Alert
             variant={notice.kind === 'error' ? 'destructive' : 'default'}
             className="mb-4 flex items-center justify-between"
@@ -324,8 +367,8 @@ export default function App() {
           session && SoloComponent ? (
             <Suspense
               fallback={
-                <Card>
-                  <CardContent className="py-16 text-center text-muted-foreground">
+                <Card className="flex h-full items-center justify-center">
+                  <CardContent className="text-muted-foreground">
                     正在加载 {activeGame.name}...
                   </CardContent>
                 </Card>
@@ -374,9 +417,11 @@ export default function App() {
         ) : null}
       </main>
 
-      <footer className="border-t bg-background py-3 text-center text-xs text-muted-foreground">
-        ClassPlay · 机房轻量内网课堂娱乐平台 {info?.version ? `(${info.version})` : ''} · Chrome 109+ 兼容
-      </footer>
+      {!inGameStage && (
+        <footer className="border-t bg-background py-2.5 text-center text-xs text-muted-foreground">
+          ClassPlay · 机房轻量内网课堂娱乐平台 {info?.version ? `(${info.version})` : ''} · Chrome 109+ 兼容
+        </footer>
+      )}
 
       <ProfileDialog
         open={profileOpen && !adminMode}

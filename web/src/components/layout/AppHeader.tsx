@@ -8,6 +8,8 @@ import {
   ShieldCheck,
   Trophy,
   UserRound,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
 } from 'lucide-react'
@@ -22,6 +24,7 @@ import {
   DialogTrigger,
 } from '@/components/ui/dialog'
 import { Separator } from '@/components/ui/separator'
+import { isSoundMuted, setSoundMuted } from '@/lib/sound'
 import type { GameMeta, PlayerSession, ServerInfo } from '@/lib/types'
 import { copyText } from '@/lib/utils'
 import type { WSStatus } from '@/lib/ws'
@@ -33,6 +36,7 @@ interface AppHeaderProps {
   wsStatus: WSStatus
   activeGame: GameMeta | null
   adminMode: boolean
+  compact?: boolean
   onBackToLobby: () => void
   onOpenAdmin: () => void
   onOpenProfile: () => void
@@ -46,12 +50,14 @@ export function AppHeader({
   wsStatus,
   activeGame,
   adminMode,
+  compact = false,
   onBackToLobby,
   onOpenAdmin,
   onOpenProfile,
   onOpenLeaderboard,
 }: AppHeaderProps) {
   const [copiedUrl, setCopiedUrl] = useState('')
+  const [muted, setMuted] = useState(() => isSoundMuted())
 
   const handleCopy = async (url: string) => {
     const ok = await copyText(url)
@@ -61,13 +67,23 @@ export function AppHeader({
     }
   }
 
+  const toggleMute = () => {
+    const next = !muted
+    setMuted(next)
+    setSoundMuted(next)
+  }
+
   return (
-    <header className="sticky top-0 z-30 border-b bg-background/95 backdrop-blur">
-      <div className="container flex h-14 max-w-6xl items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
+    <header className="sticky top-0 z-30 shrink-0 border-b bg-background/95 backdrop-blur">
+      <div
+        className={`mx-auto flex w-full items-center justify-between gap-2 px-4 ${
+          compact ? 'h-11 max-w-[1600px]' : 'container h-14 max-w-6xl'
+        }`}
+      >
+        <div className="flex items-center gap-2">
           {activeGame || adminMode ? (
-            <Button variant="ghost" size="sm" onClick={onBackToLobby}>
-              <ArrowLeft className="mr-1.5 h-4 w-4" />
+            <Button variant="ghost" size="sm" className="h-8 px-2" onClick={onBackToLobby}>
+              <ArrowLeft className="mr-1 h-4 w-4" />
               返回大厅
             </Button>
           ) : (
@@ -81,16 +97,16 @@ export function AppHeader({
 
           {adminMode && (
             <>
-              <Separator orientation="vertical" className="h-5" />
-              <span className="font-semibold">教师控场后台</span>
+              <Separator orientation="vertical" className="h-4" />
+              <span className="text-sm font-semibold">教师控场后台</span>
             </>
           )}
 
           {activeGame && !adminMode && (
             <>
-              <Separator orientation="vertical" className="h-5" />
+              <Separator orientation="vertical" className="h-4" />
               <div className="flex items-center gap-2">
-                <span className="font-semibold">{activeGame.name}</span>
+                <span className="text-sm font-semibold">{activeGame.name}</span>
                 <Button
                   size="sm"
                   variant="outline"
@@ -105,12 +121,27 @@ export function AppHeader({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          {/* Sound Toggle */}
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-8 w-8"
+            title={muted ? '已静音（点击开启回合提示音）' : '已开启提示音（点击静音）'}
+            onClick={toggleMute}
+          >
+            {muted ? (
+              <VolumeX className="h-4 w-4 text-muted-foreground" />
+            ) : (
+              <Volume2 className="h-4 w-4" />
+            )}
+          </Button>
+
           {/* LAN Share Dialog */}
           {info && (
             <Dialog>
               <DialogTrigger asChild>
-                <Button variant="outline" size="sm" className="hidden gap-1.5 md:inline-flex">
+                <Button variant="outline" size="sm" className="hidden h-8 gap-1.5 md:inline-flex">
                   <Network className="h-3.5 w-3.5" />
                   内网地址
                 </Button>
@@ -175,7 +206,7 @@ export function AppHeader({
           {/* Live Connection Badge */}
           <Badge
             variant={wsStatus === 'connected' ? 'secondary' : 'destructive'}
-            className="hidden gap-1 sm:inline-flex"
+            className="hidden h-7 gap-1 px-2 text-xs sm:inline-flex"
           >
             {wsStatus === 'connected' ? (
               <Wifi className="h-3 w-3 text-emerald-600" />
@@ -183,9 +214,9 @@ export function AppHeader({
               <WifiOff className="h-3 w-3" />
             )}
             {wsStatus === 'connected'
-              ? '已联机'
+              ? '在线'
               : wsStatus === 'connecting'
-                ? '连接中...'
+                ? '连接中'
                 : '重连中'}
           </Badge>
 
@@ -194,7 +225,7 @@ export function AppHeader({
             variant={adminMode ? 'default' : 'outline'}
             size="sm"
             onClick={onOpenAdmin}
-            className="gap-1.5"
+            className="h-8 gap-1.5"
           >
             <ShieldCheck className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">教师后台</span>
@@ -202,14 +233,9 @@ export function AppHeader({
 
           {/* Player Profile Button */}
           {!adminMode && (
-            <Button variant="outline" size="sm" onClick={onOpenProfile} className="gap-1.5">
+            <Button variant="outline" size="sm" onClick={onOpenProfile} className="h-8 gap-1.5">
               <UserRound className="h-3.5 w-3.5" />
-              <span>{session ? session.nickname : '设置昵称'}</span>
-              {session?.seat && (
-                <span className="hidden text-xs text-muted-foreground sm:inline">
-                  ({session.seat})
-                </span>
-              )}
+              <span className="max-w-[96px] truncate">{session ? session.nickname : '设置昵称'}</span>
             </Button>
           )}
         </div>

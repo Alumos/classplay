@@ -17,12 +17,22 @@ export interface SoloGameProps {
   onOpenLeaderboard: () => void
 }
 
+export interface MultiplayerDockSlots {
+  /** Compact 1-line Room Code + Copy + Leave strip for the top of the right dock */
+  roomStrip: React.ReactNode
+  /** Rematch CTA bar when room.status === 'finished' */
+  rematchBar: React.ReactNode
+  /** Flex-1 scrollable seats + quick-phrase chat panel for the bottom of the right dock */
+  chatPanel: React.ReactNode
+}
+
 export interface MultiplayerGameProps {
   game: GameMeta
   room: RoomSnapshot<any>
   session: PlayerSession
   sendAction: (action: string, data?: unknown) => void
   onResign: () => void
+  dock: MultiplayerDockSlots
 }
 
 export interface GameVisualEntry {

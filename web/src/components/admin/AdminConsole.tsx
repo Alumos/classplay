@@ -99,6 +99,9 @@ export function AdminConsole({ onExit, onControlUpdated }: AdminConsoleProps) {
   const [paused, setPaused] = useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
 
+  // Controlled active tab so refreshing or switching filters never jumps back to tab 1
+  const [activeTab, setActiveTab] = useState('control')
+
   // Leaderboard management
   const [selectedLbGame, setSelectedLbGame] = useState('')
   const [lbEntries, setLbEntries] = useState<LeaderboardEntry[]>([])
@@ -116,16 +119,14 @@ export function AdminConsole({ onExit, onControlUpdated }: AdminConsoleProps) {
     onConfirm: () => Promise<void>
   } | null>(null)
 
-  const syncSettingsFromDashboard = (dash: AdminDashboard) => {
+  const syncSettingsFromDashboard = useCallback((dash: AdminDashboard) => {
     setTitleInput(dash.settings.title)
     setAnnouncementInput(dash.settings.announcement)
     setPauseMsgInput(dash.settings.pauseMessage)
     setAllowSpectators(dash.settings.allowSpectators)
     setPaused(dash.settings.paused)
-    if (!selectedLbGame && dash.games.length > 0) {
-      setSelectedLbGame(dash.games[0].meta.id)
-    }
-  }
+    setSelectedLbGame((prev) => prev || dash.games[0]?.meta.id || '')
+  }, [])
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -135,7 +136,7 @@ export function AdminConsole({ onExit, onControlUpdated }: AdminConsoleProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载控场面板失败')
     }
-  }, [selectedLbGame])
+  }, [syncSettingsFromDashboard])
 
   const loadStatus = useCallback(async () => {
     setLoading(true)
@@ -542,7 +543,7 @@ export function AdminConsole({ onExit, onControlUpdated }: AdminConsoleProps) {
       </div>
 
       {/* Main Control Tabs */}
-      <Tabs defaultValue="control" className="w-full">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
         <TabsList className="grid w-full grid-cols-2 sm:grid-cols-4">
           <TabsTrigger value="control" className="gap-1.5">
             <SlidersHorizontal className="h-3.5 w-3.5" />
