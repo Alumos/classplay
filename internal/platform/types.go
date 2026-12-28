@@ -95,6 +95,11 @@ type MatchEngine interface {
 	HandleResign(seat int) (ActionResult, error)
 }
 
+// TickerEngine is an optional interface for matches requiring periodic 1-second server ticks (e.g. round timers).
+type TickerEngine interface {
+	OnTick(now time.Time) (ActionResult, bool)
+}
+
 // GameModule is the plugin interface every mini-game implements.
 type GameModule interface {
 	Meta() GameMeta

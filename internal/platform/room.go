@@ -43,6 +43,7 @@ type room struct {
 	RematchVotes map[string]bool
 	BotSeq       int
 	BotTimer     *time.Timer
+	TickStop     chan struct{}
 	MatchRound   int
 }
 
@@ -324,10 +325,7 @@ func (rm *RoomManager) ClearAllRoomsAndQueues(reason string) (int, int) {
 }
 
 func (rm *RoomManager) destroyRoomLocked(code string, r *room) []string {
-	if r.BotTimer != nil {
-		r.BotTimer.Stop()
-		r.BotTimer = nil
-	}
+	rm.stopRoomTimersLocked(r)
 	var notify []string
 	for _, s := range r.Seats {
 		if !s.IsBot {
@@ -857,9 +855,7 @@ func (rm *RoomManager) leaveRoomLocked(playerID string) ([]roomPush, []string) {
 	}
 	if humanCount == 0 {
 		// Dissolve room if no humans remain.
-		if r.BotTimer != nil {
-			r.BotTimer.Stop()
-		}
+		rm.stopRoomTimersLocked(r)
 		var notify []string
 		for specID := range r.Spectators {
 			delete(rm.playerRoom, specID)
@@ -1080,10 +1076,7 @@ func (rm *RoomManager) StartGame(hostID string) error {
 }
 
 func (rm *RoomManager) startRoomMatchLocked(r *room) error {
-	if r.BotTimer != nil {
-		r.BotTimer.Stop()
-		r.BotTimer = nil
-	}
+	rm.stopRoomTimersLocked(r)
 	engine, err := r.Module.NewMatch(r.Seats, r.Options)
 	if err != nil {
 		return err
@@ -1099,7 +1092,77 @@ func (rm *RoomManager) startRoomMatchLocked(r *room) error {
 	r.RematchVotes = make(map[string]bool)
 	r.MatchRound++
 	r.addSystemChat(fmt.Sprintf("第 %d 局开始！祝大家玩得开心", r.MatchRound))
+	if _, ok := engine.(TickerEngine); ok {
+		stopCh := make(chan struct{})
+		r.TickStop = stopCh
+		go rm.runRoomTicker(r.Code, stopCh)
+	}
 	return nil
+}
+
+func (rm *RoomManager) stopRoomTimersLocked(r *room) {
+	if r.BotTimer != nil {
+		r.BotTimer.Stop()
+		r.BotTimer = nil
+	}
+	if r.TickStop != nil {
+		close(r.TickStop)
+		r.TickStop = nil
+	}
+}
+
+func (rm *RoomManager) runRoomTicker(code string, stopCh chan struct{}) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-rm.stopCh:
+			return
+		case now := <-ticker.C:
+			rm.handleRoomTick(code, now)
+		}
+	}
+}
+
+func (rm *RoomManager) handleRoomTick(code string, now time.Time) {
+	rm.mu.Lock()
+	r, ok := rm.rooms[code]
+	if !ok || r.Status != RoomPlaying || r.Engine == nil {
+		rm.mu.Unlock()
+		return
+	}
+	te, ok := r.Engine.(TickerEngine)
+	if !ok {
+		rm.mu.Unlock()
+		return
+	}
+	res, changed := te.OnTick(now)
+	if !changed && !res.Finished {
+		rm.mu.Unlock()
+		return
+	}
+	if res.Event != "" {
+		r.addSystemChat(res.Event)
+	}
+	var finished bool
+	if res.Finished {
+		rm.finishMatchLocked(r, res)
+		finished = true
+	}
+	r.UpdatedAt = now
+	pushes := rm.collectRoomPushesLocked(r)
+	var lobby LobbySnapshot
+	if finished {
+		lobby = rm.buildLobbySnapshotLocked()
+	}
+	rm.mu.Unlock()
+
+	rm.dispatchRoomPushes(pushes)
+	if finished {
+		rm.hub.BroadcastLobby("lobby_snapshot", lobby)
+	}
 }
 
 func (rm *RoomManager) RequestRematch(playerID string) error {
@@ -1355,10 +1418,7 @@ func (rm *RoomManager) runBotTurn(code string) {
 }
 
 func (rm *RoomManager) finishMatchLocked(r *room, res ActionResult) {
-	if r.BotTimer != nil {
-		r.BotTimer.Stop()
-		r.BotTimer = nil
-	}
+	rm.stopRoomTimersLocked(r)
 	r.Status = RoomFinished
 	r.WinnerSeat = res.WinnerSeat
 	r.IsDraw = res.IsDraw
@@ -1548,9 +1608,7 @@ func (rm *RoomManager) cleanupStaleRooms() {
 			idleLimit = 2 * time.Minute
 		}
 		if now.Sub(r.UpdatedAt) > idleLimit {
-			if r.BotTimer != nil {
-				r.BotTimer.Stop()
-			}
+			rm.stopRoomTimersLocked(r)
 			for _, s := range r.Seats {
 				if !s.IsBot {
 					delete(rm.playerRoom, s.PlayerID)

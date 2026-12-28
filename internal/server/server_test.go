@@ -60,8 +60,8 @@ func TestFullHTTPAndWebSocketGameplay(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&info)
 	_ = resp.Body.Close()
-	if len(info.Games) != 6 {
-		t.Fatalf("expected 6 games, got %d", len(info.Games))
+	if len(info.Games) != 9 {
+		t.Fatalf("expected 9 games, got %d", len(info.Games))
 	}
 
 	// 2. Register two students via HTTP API.
@@ -223,8 +223,8 @@ func TestAdminSetupAuthAndLiveControls(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("toggle game failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if len(reg.ListMeta()) != 5 {
-		t.Fatalf("expected 5 enabled games after disabling xiangqi, got %d", len(reg.ListMeta()))
+	if len(reg.ListMeta()) != 8 {
+		t.Fatalf("expected 8 enabled games after disabling xiangqi, got %d", len(reg.ListMeta()))
 	}
 
 	req = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewBufferString(`{"paused":true,"announcement":"马上开始讲课！"}`))

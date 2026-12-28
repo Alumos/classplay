@@ -1,9 +1,12 @@
 import React, { lazy } from 'react'
 import {
   CircleDot,
+  Crosshair,
   Crown,
   Gamepad2,
   Grid2x2,
+  Layers,
+  Palette,
   Plane,
   Target,
   Zap,
@@ -47,6 +50,9 @@ const LazyGomoku = lazy(() => import('@/games/gomoku'))
 const LazyXiangqi = lazy(() => import('@/games/xiangqi'))
 const LazyLudo = lazy(() => import('@/games/ludo'))
 const LazyWeiqi = lazy(() => import('@/games/weiqi'))
+const LazySnooker = lazy(() => import('@/games/snooker'))
+const LazyDrawGuess = lazy(() => import('@/games/drawguess'))
+const LazyUNO = lazy(() => import('@/games/uno'))
 
 /**
  * Frontend game registry (lazy-loaded per game).
@@ -54,6 +60,18 @@ const LazyWeiqi = lazy(() => import('@/games/weiqi'))
  * and register its visual entry here.
  */
 const GAME_VISUALS: Record<string, GameVisualEntry> = {
+  snooker: {
+    icon: Crosshair,
+    MultiplayerComponent: LazySnooker,
+  },
+  drawguess: {
+    icon: Palette,
+    MultiplayerComponent: LazyDrawGuess,
+  },
+  uno: {
+    icon: Layers,
+    MultiplayerComponent: LazyUNO,
+  },
   gomoku: {
     icon: CircleDot,
     MultiplayerComponent: LazyGomoku,
